@@ -9,21 +9,29 @@
 # quiet: run alone on an idle machine, for benchmarks. A disturbed sample exits 75.
 # when_env: exact caller environment values required for a match. The first matching
 # rule wins, so put rules with environment conditions before their general fallback.
-# pin_cpu: run the command on this logical CPU using taskset. The CPU must be available
-# to Headroom. Pinning can be combined with quiet or used while other work runs.
+# pin_cpu: "auto" assigns a logical CPU at launch. Concurrent pinned jobs get
+# different CPUs. Use an integer to request a specific logical CPU.
 
 # Uncomment and adapt the examples for commands used on this machine.
 # [[command]]
 # match = ["uv", "run", "pytest"]
-# If comparable test runs show 3.8, 4.0, and 5.2 PEAK GiB in hr history,
-# the median is 4.0 GiB. Add about 10% for the admission estimate.
-# memory = 4.4
+# If a representative test run averages 4 GiB over its lifetime (AVG GiB
+# in hr history), reserve about 4 GiB when scheduling it alongside other jobs.
+# memory = 4
 
-# Example for a benchmark CLI with a --threads option. Adapt the name and CPU locally.
+# Pin a single-thread run. Adapt the command and thread setting locally.
+# For: benchmark --threads 1
 # [[command]]
 # match = ["benchmark", "--threads", "1"]
-# pin_cpu = 3
-#
+# pin_cpu = "auto"
+
+# For: OMP_NUM_THREADS=1 benchmark
+# [[command]]
+# match = ["benchmark"]
+# when_env = { OMP_NUM_THREADS = "1" }
+# pin_cpu = "auto"
+
+# Other benchmark runs use quiet mode. Keep this fallback last.
 # [[command]]
 # match = ["benchmark"]
 # quiet = true

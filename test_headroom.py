@@ -491,6 +491,19 @@ class TransparentTests(unittest.TestCase):
             # A queued command must see the environment a direct run would.
             self.assertEqual(queued.call_args.kwargs["environ"], dict(hr.os.environ))
 
+    def test_auto_pin_spreads_jobs_and_reuses_released_cpu(self):
+        allowed = {0, 1, 4, 5}
+        jobs = {"fixed": {"admitted": True, "pin_cpu": 0}}
+        with patch.object(Path, "read_text", autospec=True,
+                          side_effect=lambda p: "11" if p.parts[-3] in ("cpu0", "cpu4") else "22"):
+            for expected in (1, 4, 5):
+                cpu = hr.available_pin("auto", jobs, allowed)
+                self.assertEqual(cpu, expected)
+                jobs[cpu] = {"admitted": True, "pin_cpu": cpu}
+            self.assertIsNone(hr.available_pin("auto", jobs, allowed))
+            del jobs[1]
+            self.assertEqual(hr.available_pin("auto", jobs, allowed), 1)
+
     def test_shim_pins_explicit_single_thread_benchmark_and_keeps_quiet_fallback(self):
         rules = [
             {"match": ["uv", "run", "*run_benchmarks.py"], "when_env": {"OMP_NUM_THREADS": "1"}, "pin_cpu": 3},
@@ -506,8 +519,8 @@ class TransparentTests(unittest.TestCase):
                         hr.os.environ["OMP_NUM_THREADS"] = threads
                     self.assertEqual(hr.shim("uv", args), 0)
                     options, command = queued.call_args.args
-                    prefix = ["taskset", "-c", "3"] if threads == "1" else []
-                    self.assertEqual(command, [*prefix, "/usr/bin/uv", *args])
+                    self.assertEqual(options.pin_cpu, 3 if threads == "1" else None)
+                    self.assertEqual(command, ["/usr/bin/uv", *args])
                     self.assertEqual(options.quiet, threads != "1")
                     self.assertEqual(queued.call_args.kwargs["environ"].get("OMP_NUM_THREADS"), threads)
 

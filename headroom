@@ -91,8 +91,8 @@ def heavy_rules():
         when_env = rule.get("when_env", {})
         if not isinstance(when_env, dict) or not all(isinstance(value, str) for value in when_env.values()):
             raise ValueError("when_env in heavy.toml must map variable names to strings")
-        if "pin_cpu" in rule and (type(rule["pin_cpu"]) is not int or rule["pin_cpu"] < 0):
-            raise ValueError("pin_cpu in heavy.toml must be a nonnegative logical CPU number")
+        if "pin_cpu" in rule and rule["pin_cpu"] != "auto" and (type(rule["pin_cpu"]) is not int or rule["pin_cpu"] < 0):
+            raise ValueError('pin_cpu in heavy.toml must be "auto" or a nonnegative logical CPU number')
     return rules
 
 
@@ -132,8 +132,7 @@ def shim(name, args):
     options = argparse.Namespace(quiet=bool(rule.get("quiet")), memory=rule.get("memory") and positive(rule["memory"]),
                                  env=[])
     command = [real, *args]
-    if "pin_cpu" in rule:
-        command = ["taskset", "-c", str(rule["pin_cpu"]), *command]
+    options.pin_cpu = rule.get("pin_cpu")
     return run_blocking(options, command, environ=dict(os.environ))
 
 
@@ -510,13 +509,15 @@ def history(as_json, quiet_only=False, details=False):
         print("No matching job history.")
         return 0
     narrow = sys.stdout.isatty() and shutil.get_terminal_size().columns < 110
-    header = "STARTED              RESULT      WAIT(s)   RUN(s)   CPUs  PEAK GiB  REQ GiB  MODE"
+    header = "STARTED              RESULT      WAIT(s)   RUN(s)   CPUs  AVG GiB  PEAK GiB  REQ GiB  MODE"
     print(styled(header if narrow else header + "   COMMAND", "1"))
     for row in records:
         def fmt(key, width):
             value = row.get(key)
             return f"{value:{width}.1f}" if value is not None else "-".rjust(width)
         start = datetime.fromtimestamp(row.get("started") or row["canceled_at"]).isoformat(timespec="seconds")
+        mean = row.get("mean_rss_bytes")
+        mean_gib = f"{mean / GIB:7.2f}" if mean is not None else "      -"
         peak = row.get("peak_rss_bytes")
         peak_gib = f"{peak / GIB:8.2f}" if peak is not None else "       -"
         code = row["exit_code"]
@@ -528,7 +529,7 @@ def history(as_json, quiet_only=False, details=False):
             result, color = f"Exit {code}", "31"
         mode = "quiet" if row["quiet"] else "batch"
         prefix = (f"{start}  {result:<9} {fmt('wait_seconds', 7)}  {fmt('run_seconds', 7)}  "
-                  f"{fmt('job_cpus', 5)}  {peak_gib}  {fmt('memory_gib', 7)}  {mode:<5}  ")
+                  f"{fmt('job_cpus', 5)}  {mean_gib}  {peak_gib}  {fmt('memory_gib', 7)}  {mode:<5}  ")
         command = shlex.join(row["command"])
         summary = prefix.replace(result, styled(result, color), 1)
         if narrow:
@@ -668,7 +669,8 @@ def task_request(task):
         opts = argv[1:split]
         if not isinstance(token, str) or not token.isalnum() or opts[opts.index("--worker") + 1] != token:
             return None
-        return SimpleNamespace(token=token, quiet="--quiet" in opts, command=argv[split + 1:],
+        return SimpleNamespace(token=token, pin_cpu=opts[opts.index("--pin-cpu") + 1] if "--pin-cpu" in opts else None,
+                               quiet="--quiet" in opts, command=argv[split + 1:],
                                memory=float(opts[opts.index("--memory") + 1]))
     except (IndexError, KeyError, ValueError):
         return None
@@ -710,7 +712,15 @@ def scheduler_sample(tasks, group, cg, cfg):
             if not reason:
                 try:
                     reason = admission_reason(cfg, req, cg, jobs)
-                except ValueError as exc:
+                    if not reason and req.pin_cpu is not None:
+                        # The sampler runs in a different service. Use the queue daemon's affinity.
+                        daemon = next((int(pid) for pid in (cg / "cgroup.procs").read_text().split()
+                                       if Path(f"/proc/{pid}/comm").read_text().strip() == "pueued"), None)
+                        if daemon is None:
+                            reason = "service affinity unknown"
+                        elif available_pin(req.pin_cpu, jobs, os.sched_getaffinity(daemon)) is None:
+                            reason = "waiting for an available pinned CPU"
+                except (OSError, ValueError) as exc:
                     reason = str(exc)
             if not reason and req.quiet:
                 reason = "waiting for quiet CPU window"
@@ -807,6 +817,26 @@ def timeline_history(as_json):
     return 0
 
 
+def available_pin(request, jobs, allowed):
+    used = {job["pin_cpu"] for job in jobs.values() if job["admitted"] and job.get("pin_cpu") is not None}
+    if request != "auto":
+        cpu = int(request)
+        if cpu not in allowed:
+            raise ValueError(f"CPU {cpu} is outside the service affinity mask")
+        return None if cpu in used else cpu
+    free = sorted(allowed - used)
+    # Prefer an untouched physical core before sharing one via SMT.
+    for cpu in free:
+        try:
+            mask = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings").read_text()
+            siblings = int(mask.replace(",", ""), 16)
+        except (OSError, ValueError):
+            siblings = 1 << cpu
+        if not any(siblings & (1 << other) for other in used):
+            return cpu
+    return free[0] if free else None
+
+
 def worker(args, cmd):
     cfg = config()
     cg = own_cgroup()
@@ -853,6 +883,10 @@ def worker(args, cmd):
                         window.popleft()
                     if not reason:
                         reason = quiet_reason(window, cfg)
+                if not reason and getattr(args, "pin_cpu", None) is not None:
+                    entry["pin_cpu"] = available_pin(args.pin_cpu, others, os.sched_getaffinity(0))
+                    if entry["pin_cpu"] is None:
+                        reason = "waiting for an available pinned CPU"
                 now_wait = time.perf_counter()
                 if last_reason:
                     key = getattr(last_reason, "category", str(last_reason))
@@ -907,20 +941,24 @@ def worker(args, cmd):
     began = time.perf_counter()
     usage = HostUsage(Backlog(args.worker))
     sampled_peak = None
+    rss_total = rss_samples = 0
 
     def observe(pid):
-        nonlocal sampled_peak
+        nonlocal sampled_peak, rss_total, rss_samples
         usage.sample()
         rss = tree_rss_bytes(cg, pid)
         if rss is not None:
             sampled_peak = max(sampled_peak or 0, rss)
+            rss_total += rss
+            rss_samples += 1
 
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     diagnostics = {"initial_marks": marks} if args.quiet else None
+    launch = cmd if entry.get("pin_cpu") is None else ["taskset", "-c", str(entry["pin_cpu"]), *cmd]
     if args.quiet:
-        code = timed_run(cmd, epoch, cg, cfg, args.client, observe, diagnostics)
+        code = timed_run(launch, epoch, cg, cfg, args.client, observe, diagnostics)
     else:
-        code = supervised(cmd, args.client, observe)
+        code = supervised(launch, args.client, observe)
     usage.sample(final=True)
     elapsed = time.perf_counter() - began
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -932,11 +970,12 @@ def worker(args, cmd):
     submitted = getattr(args, "submitted", None)
     save_usage(dict(token=args.worker, command=cmd, started=started, submitted=submitted,
                     wait_seconds_by_reason=wait_seconds, max_memory_shortfall_gib=shortfalls,
-                    quiet_diagnostics=diagnostics, cpu_max_at_start=quota, last_wait_reason=last_reason,
+                    quiet_diagnostics=diagnostics, pin_cpu=entry.get("pin_cpu"), cpu_max_at_start=quota, last_wait_reason=last_reason,
                     prelaunch_host_pct=waiting.opening if waiting else None,
                     service_throttled_periods=(throttle_end - throttle_start
                                                if None not in (throttle_start, throttle_end) else None),
-                    peak_rss_bytes=max(process_peak, sampled_peak or 0),
+                    mean_rss_bytes=rss_total / rss_samples if rss_samples else None,
+                    rss_samples=rss_samples, peak_rss_bytes=max(process_peak, sampled_peak or 0),
                     max_process_rss_bytes=process_peak, sampled_tree_peak_rss_bytes=sampled_peak,
                     quiet=args.quiet, memory_gib=args.memory, run_seconds=elapsed,
                     wait_seconds=started - submitted if submitted is not None else None,
@@ -1034,7 +1073,7 @@ def status(tasks, single=False):
         if state == "Done":
             badge = "Done" if result_code(task) == 0 else "Failed"
         if badge == "Executing":
-            note = ""
+            note = f"pinned to CPU {job['pin_cpu']}" if job.get("pin_cpu") is not None else ""
         order = {"Executing": 0, "Waiting": 1, "Starting": 2, "Queued": 3, "Done": 5, "Failed": 5}
         color = {"Executing": "32", "Waiting": "33", "Queued": "36", "Failed": "31"}.get(badge, "39")
         budget = f"{req.memory:g} GiB" if req else ""
@@ -1238,6 +1277,7 @@ def main(argv):
     parser.add_argument("--memory", type=positive)
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("--submitted", type=float, help=argparse.SUPPRESS)
+    parser.add_argument("--pin-cpu", help=argparse.SUPPRESS)
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     parser.add_argument("--client", help=argparse.SUPPRESS)
     args = parser.parse_args(opts[1:] if blocking else opts)
@@ -1266,6 +1306,8 @@ def submit(args, cmd, client=None, environ=None):
             str(SCRIPT), "--worker", token, "--memory", str(memory), "--submitted", str(time.time())]
     if args.quiet:
         call.append("--quiet")
+    if getattr(args, "pin_cpu", None) is not None:
+        call += ["--pin-cpu", str(args.pin_cpu)]
     if client:
         call += ["--client", client]
     if environ is not None:

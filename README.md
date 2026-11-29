@@ -28,4 +28,4 @@ hr user -- blender         # Leave room for Blender until it exits
 
 ## Ask your agent to set it up
 
-> Install github.com/nathanaelrea/headroom and follow its [agent setup guide](docs/agent-setup.md). Ask before reading my Bash history. Find my slow builds, tests, and benchmarks, use subagents to time them, and set each RAM estimate to the median of several comparable runs plus about 10%.
+> Install github.com/nathanaelrea/headroom and follow its [agent setup guide](docs/agent-setup.md). Ask before reading my Bash history. Find my slow builds, tests, and benchmarks, use subagents to time them, and set each RAM estimate to the average memory used throughout a representative run.
