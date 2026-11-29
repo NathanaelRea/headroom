@@ -1,0 +1,340 @@
+"""Regression tests for admission and benchmark validity."""
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+import io
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+loader = importlib.machinery.SourceFileLoader("headroom", str(Path(__file__).with_name("headroom")))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+hr = importlib.util.module_from_spec(spec)
+loader.exec_module(hr)
+
+
+class AdmissionTests(unittest.TestCase):
+    def test_user_watch_expires_or_tracks_busy_pid_until_exit(self):
+        w = hr.user_work
+        with tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)):
+            with patch.object(w.time, "time", return_value=100):
+                hr.main(["user"])
+            request, = w.requests(hr.CONTROL)
+            self.assertEqual(w.read(request)["until"], 700)
+            with patch.object(w, "discover", return_value=({}, None)):
+                w.refresh(hr.CONTROL, 110, {}, 2)
+            self.assertIsNotNone(w.reserved(hr.CONTROL))
+            p = w.Process(987654, 123, 40, w.GIB, "example")
+            with patch.object(w, "discover", return_value=({}, p)):
+                w.refresh(hr.CONTROL, 120, {}, 2)
+            with patch.object(w, "process", return_value=p):
+                w.refresh(hr.CONTROL, 130, {}, 2)
+            self.assertIn("example (987654)", w.reserved(hr.CONTROL)["names"])
+            reused = w.Process(p.pid, 456, 1, 1024, "other")
+            with patch.object(w, "process", return_value=reused):
+                w.refresh(hr.CONTROL, 135, {}, 2)
+            self.assertIsNone(w.reserved(hr.CONTROL))
+
+    def test_user_reservation_allows_build_and_headroom_checks_extra_host_ram(self):
+        with (tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)),
+              patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
+              patch.object(hr, "config", return_value={}),
+              patch.object(hr, "memory_reason", return_value="") as memory,
+              patch.dict(hr.os.environ), patch.object(hr.os, "execvp") as launch):
+            hr.main(["user", "--pid", str(hr.os.getpid())])
+            self.assertEqual(hr.hold_reason(), "")
+            args = type("Args", (), {"worker": "test", "quiet": False, "memory": 4, "client": None})()
+            hr.worker(args, ["build"])
+            extra = hr.user_work.reserved(hr.CONTROL)["extra_ram"] / hr.GIB
+            self.assertGreater(extra, 0)
+            memory.assert_called_once_with({}, 4, Path("/headroom.service"), extra_host_gib=extra,
+                                           committed_gib=0)
+            launch.assert_called_once_with("build", ["build"])
+            hr.main(["user", "off"])
+            self.assertIsNone(hr.user_work.reserved(hr.CONTROL))
+
+    def test_measurement_replaces_provisional_budget(self):
+        w = hr.user_work
+        with tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)):
+            p = w.Process(123, 55, 100, w.GIB, "renderer")
+            with patch.object(w, "process", return_value=p):
+                hr.main(["user", "--pid", "123"])
+                prior = w.refresh(hr.CONTROL, 10, {}, 2)
+            self.assertTrue(w.reserved(hr.CONTROL)["provisional"])
+            active = w.Process(123, 55, 100 + 3 * w.HZ, w.GIB + 4096, "renderer")
+            with patch.object(w, "process", return_value=active):
+                w.refresh(hr.CONTROL, 12, prior, 2)
+            state = w.reserved(hr.CONTROL)
+            self.assertFalse(state["provisional"])
+            self.assertEqual(state["cpu"], 1.5)
+            self.assertEqual(state["extra_ram"], 4096)
+
+    def test_cpu_load_reports_total_and_busiest_core(self):
+        before = {"cpu0": (100, 100), "cpu1": (100, 100)}
+        after = {"cpu0": (200, 100), "cpu1": (200, 200)}
+        self.assertEqual(hr.cpu_load(before, after), (1.0, 100.0))
+
+    def test_quiet_window_tolerates_desktop_spikes_but_not_sustained_load(self):
+        cfg = {"quiet_seconds": 10, "quiet_idle_cpus": 1.5, "quiet_core_busy_percent": 50}
+        cores = lambda busy: {f"cpu{i}": (1000, 1000 - b) for i, b in enumerate(busy)}
+        idle = {f"cpu{i}": (0, 0) for i in range(4)}
+        # Over ten seconds one core averaged 25% and the total 0.4 CPUs: a desktop, so quiet.
+        self.assertEqual(hr.quiet_reason([(0, idle), (10, cores([250, 50, 50, 50]))], cfg), "")
+        self.assertIn("busiest core 90%", hr.quiet_reason([(0, idle), (10, cores([900, 0, 0, 0]))], cfg))
+        self.assertIn("outside load 2.0 CPUs", hr.quiet_reason([(0, idle), (10, cores([500] * 4))], cfg))
+        self.assertEqual(hr.quiet_reason([(0, idle), (9, cores([0] * 4))], cfg), "waiting for quiet CPU window")
+
+    def test_foreground_task_detected_even_if_it_ends_during_benchmark(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)):
+            cfg = {"quiet_external_cpus": 0.5}
+            epoch = hr.generation()
+            # Simulate a foreground task that starts and finishes between sampling intervals.
+            hr.publish("activity", "foreground-started")
+            self.assertFalse(hr.foreground_active())
+            self.assertEqual(hr.timed_run(["/usr/bin/true"], epoch, hr.own_cgroup(), cfg), 75)
+            self.assertEqual(hr.timed_run(["/usr/bin/false"], epoch, hr.own_cgroup(), cfg), 1)
+
+    def test_queued_benchmark_waits_for_a_full_quiet_window(self):
+        args = type("Args", (), {"worker": "test", "quiet": True, "memory": 1, "client": None})()
+        cfg = {"quiet_seconds": 2, "quiet_idle_cpus": 1.5, "quiet_core_busy_percent": 40}
+        # One core: busy for the first second, then idle. Ticks are cumulative (total, idle).
+        samples = [{"cpu0": (0, 0)}, {"cpu0": (100, 0)}, {"cpu0": (200, 100)}, {"cpu0": (300, 200)},
+                   {"cpu0": (400, 300)}]
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(hr, "CONTROL", Path(directory)),
+              patch.object(hr, "config", return_value=cfg),
+              patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
+              patch.object(hr, "memory_reason", return_value=""),
+              patch.object(hr, "cpu_sample", side_effect=samples) as sampling,
+              patch.object(hr.time, "monotonic", side_effect=range(5)),
+              patch.object(hr.time, "sleep"),
+              patch.dict(hr.os.environ),
+              patch.object(hr, "timed_run", return_value=0)):
+            self.assertEqual(hr.worker(args, ["true"]), 0)
+            # t=2 spans the busy second (50% average); t=3 spans two idle seconds and admits.
+            self.assertEqual(sampling.call_count, 4)
+
+
+def task(key, state, result=None):
+    status = {"Done": {"result": result, "start": "2026-01-01T00:00:00+00:00",
+                       "end": "2026-01-01T00:00:01+00:00"}} if state == "Done" else state
+    return {"id": key, "status": status, "created_at": "2026-01-01T00:00:00+00:00",
+            "envs": {}, "label": None, "path": "/w"}
+
+
+def entry(order, quiet=False, admitted=False, memory=4):
+    return {"order": order, "quiet": quiet, "admitted": admitted, "memory": memory}
+
+
+class ConcurrencyTests(unittest.TestCase):
+    def test_quiet_benchmarks_run_alone_and_drain_the_queue(self):
+        reason = hr.order_reason
+        build = {"b": entry(1, admitted=True)}
+        self.assertEqual(reason(5, False, build), "")
+        self.assertIn("running jobs", reason(5, True, build))
+        pending_quiet = {"q": entry(3, quiet=True)}
+        self.assertIn("earlier quiet", reason(5, False, pending_quiet))
+        self.assertEqual(reason(2, False, pending_quiet), "")
+        self.assertIn("earlier quiet", reason(5, True, pending_quiet))
+        self.assertEqual(reason(5, False, {"q": entry(9, quiet=True, admitted=True)}), "quiet benchmark running")
+
+    def test_unallocated_commitments_count_against_memory(self):
+        cfg = {"desktop_reserve_gib": 6, "memory_some_avg10_limit": 100}
+        cg = Path("/sys/fs/cgroup/fake/headroom.service")
+        meminfo = f"MemAvailable: {16 * 1024 * 1024} kB\n"
+        with (patch.object(hr, "cgroup_used", return_value=hr.GIB),
+              patch.object(hr.Path, "read_text", lambda self: meminfo if self.name == "meminfo"
+                           else "some avg10=0.00 avg60=0 avg300=0 total=0\n" if self.name == "memory"
+                           else "max")):
+            self.assertEqual(hr.memory_reason(cfg, 4, cg, committed_gib=4), "")
+            # Two admitted 4 GiB jobs using 1 GiB so far leave 7 GiB unspent: 4 + 6 + 7 > 16.
+            self.assertIn("17.0 GiB needed", hr.memory_reason(cfg, 4, cg, committed_gib=8))
+
+    def test_ledger_prunes_exited_workers(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)):
+            me = hr.user_work.process(hr.os.getpid())
+            jobs = Path(directory) / "jobs"
+            jobs.mkdir()
+            hr.user_work.atomic(jobs / "live.json", {"pid": me.pid, "start": me.start})
+            hr.user_work.atomic(jobs / "gone.json", {"pid": me.pid, "start": me.start + 1})
+            self.assertEqual(list(hr.ledger()), ["live"])
+            self.assertFalse((jobs / "gone.json").exists())
+
+    def test_concurrent_workers_see_each_others_commitments(self):
+        args = lambda token: type("Args", (), {"worker": token, "quiet": False, "memory": 4, "client": None})()
+        seen = []
+        def memory(cfg, need, cg, extra_host_gib=0, committed_gib=0):
+            seen.append(committed_gib)
+            return ""
+        with (tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)),
+              patch.object(hr, "config", return_value={}),
+              patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
+              patch.object(hr, "memory_reason", side_effect=memory),
+              patch.dict(hr.os.environ), patch.object(hr.os, "execvp")):
+            hr.worker(args("first"), ["build"])
+            hr.worker(args("second"), ["build"])
+            self.assertEqual(seen, [0, 4])
+            self.assertTrue(all(e["admitted"] for e in hr.ledger().values()))
+
+
+class ClientTests(unittest.TestCase):
+    def test_submission_forwards_only_selected_environment(self):
+        environ = {"PATH": "/bin", "LC_ALL": "C", "MOJO_HOME": "/m", "SECRET_TOKEN": "x",
+                   "STRUT_MOJO_BIN": "/s", "EXTRA": "1", "CLAUDE_CODE_SESSION_ID": "abc"}
+        cfg = {"default_job_gib": 4, "forward_env": ["MOJO_*", "STRUT_MOJO_BIN"]}
+        with (patch.dict(hr.os.environ, environ, clear=True),
+              patch.object(hr, "config", return_value=cfg),
+              patch.object(hr.subprocess, "run") as run):
+            run.return_value.returncode = 0
+            hr.main(["--quiet", "--env", "EXTRA", "--", "make", "-j8"])
+        call, = run.call_args_list
+        argv, env = call.args[0], call.kwargs["env"]
+        self.assertEqual(argv[argv.index("--label") + 1], "abc quiet make -j8")
+        self.assertEqual(argv[-3:], ["--", "make", "-j8"])
+        self.assertIn("--quiet", argv[:-3])
+        self.assertEqual(argv[argv.index("--memory") + 1], "4")
+        self.assertEqual(env.pop("HEADROOM_TOKEN"), argv[argv.index("--worker") + 1])
+        self.assertEqual(env, {"PATH": "/bin", "LC_ALL": "C", "MOJO_HOME": "/m",
+                               "STRUT_MOJO_BIN": "/s", "EXTRA": "1"})
+
+    def test_nested_submission_runs_inline(self):
+        with (patch.dict(hr.os.environ, {"HEADROOM_ACTIVE": "1"}),
+              patch.object(hr, "own_cgroup", return_value=Path("/x/headroom.service")),
+              patch.object(hr.os, "execvp", side_effect=SystemExit) as launch,
+              patch.object(hr.subprocess, "run") as run, self.assertRaises(SystemExit)):
+            hr.main(["--", "make"])
+        launch.assert_called_once_with("make", ["make"])
+        run.assert_not_called()
+
+    def test_config_rejects_bad_forward_env(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONFIG", Path(directory)):
+            (Path(directory) / "config.toml").write_text('default_job_gib = 4\nforward_env = "MOJO_*"\n')
+            with self.assertRaises(ValueError):
+                hr.config()
+
+    def test_result_codes(self):
+        self.assertEqual(hr.result_code(task("1", "Done", "Success")), 0)
+        self.assertEqual(hr.result_code(task("1", "Done", {"Failed": 75})), 75)
+        self.assertEqual(hr.result_code(task("1", "Done", "Killed")), 1)
+
+    def test_wait_timeout_returns_124_and_leaves_job(self):
+        with (patch.object(hr, "snapshot", return_value={"7": task("7", "Queued")}),
+              patch.object(hr.subprocess, "run", side_effect=subprocess.TimeoutExpired("pueue", 2)) as run):
+            self.assertEqual(hr.manage("wait", ["--timeout", "2", "7"]), 124)
+        self.assertEqual(run.call_args.kwargs["timeout"], 2)
+
+    def test_status_hides_old_finished_jobs(self):
+        tasks = [task(str(i), "Done", "Success") for i in range(10)] + [task("10", "Queued")]
+        shown, hidden = hr.recent(tasks)
+        self.assertEqual([t["id"] for t in shown], ["5", "6", "7", "8", "9", "10"])
+        self.assertEqual(hidden, 5)
+
+
+RULES = [{"match": ["uv", "run", "mojo", "build"]},
+         {"match": ["uv", "run", "*run_tests.py"], "memory": 6},
+         {"match": ["bench"], "quiet": True}]
+
+
+class TransparentTests(unittest.TestCase):
+    def test_classify_matches_ordered_words_with_globs(self):
+        self.assertIs(hr.classify(["/usr/bin/uv", "run", "--frozen", "mojo", "build", "x"], RULES), RULES[0])
+        self.assertIs(hr.classify(["uv", "run", "scripts/run_tests.py", "-k", "x"], RULES), RULES[1])
+        self.assertIsNone(hr.classify(["uv", "run", "build", "mojo"], RULES))
+        self.assertIsNone(hr.classify(["uv", "sync"], RULES))
+        self.assertIsNone(hr.classify(["xuv", "run", "mojo", "build"], RULES))
+
+    def test_heavy_rules_validate(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONFIG", Path(directory)):
+            self.assertEqual(hr.heavy_rules(), [])
+            (Path(directory) / "heavy.toml").write_text('[[command]]\nmatch = "uv"\n')
+            with self.assertRaises(ValueError):
+                hr.heavy_rules()
+
+    def test_shim_runs_unlisted_commands_directly_and_queues_listed_ones(self):
+        with (patch.object(hr, "heavy_rules", return_value=RULES),
+              patch.object(hr, "real_program", return_value="/usr/bin/uv"),
+              patch.object(hr.os, "execv", side_effect=SystemExit) as direct,
+              patch.object(hr, "run_blocking", return_value=3) as queued):
+            with self.assertRaises(SystemExit):
+                hr.shim("uv", ["sync"])
+            direct.assert_called_once_with("/usr/bin/uv", ["/usr/bin/uv", "sync"])
+            self.assertEqual(hr.shim("uv", ["run", "run_tests.py"]), 3)
+            options, cmd = queued.call_args.args
+            self.assertEqual((options.memory, options.quiet, cmd), (6, False, ["/usr/bin/uv", "run", "run_tests.py"]))
+
+    def test_shell_shim_passes_through_outside_agents_and_inside_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "real").mkdir()
+            (root / "shims").mkdir()
+            real = root / "real/fakeprog"
+            real.write_text("#!/bin/sh\necho real \"$@\"\n")
+            real.chmod(0o755)
+            (root / "shims/fakeprog").symlink_to(hr.SHIM)
+            base = {"PATH": f"{root}/shims:{root}/real:/usr/bin:/bin", "HOME": directory}
+            def run(**extra):
+                return subprocess.run(["fakeprog", "a b"], env={**base, **extra}, capture_output=True,
+                                      text=True, check=True).stdout
+            self.assertEqual(run(), "real a b\n")
+            self.assertEqual(run(CLAUDECODE="1", HEADROOM_ACTIVE="1"), "real a b\n")
+            # An agent shell goes through Python, which finds no heavy.toml and runs the real program.
+            self.assertEqual(run(CLAUDECODE="1"), "real a b\n")
+
+    def test_blocking_run_streams_log_and_returns_job_code(self):
+        class Waiter:
+            polls = iter([None, None, 0])
+            def poll(self):
+                return next(self.polls)
+            def wait(self, timeout):
+                log.write_text("hello\nworld\n")
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "7.log"
+            log.write_text("hello\n")
+            out = io.TextIOWrapper(io.BytesIO())
+            with (patch.object(hr, "submit", return_value="7") as submit,
+                  patch.object(hr, "log_path", return_value=log),
+                  patch.object(hr.subprocess, "Popen", return_value=Waiter()),
+                  patch.object(hr, "snapshot", return_value={"7": task("7", "Done", {"Failed": 3})}),
+                  patch.object(hr.signal, "signal"), patch.object(hr.sys, "stdout", out)):
+                self.assertEqual(hr.run_blocking(type("A", (), {"quiet": False})(), ["make"]), 3)
+            self.assertEqual(out.buffer.getvalue(), b"hello\nworld\n")
+            me = hr.user_work.process(os.getpid())
+            self.assertEqual(submit.call_args.kwargs["client"], f"{me.pid}:{me.start}")
+
+    def test_job_is_skipped_or_stopped_when_its_client_vanishes(self):
+        gone = "1:0"  # PID 1 belongs to root, so it never matches a live client.
+        self.assertFalse(hr.client_alive(gone))
+        args = type("Args", (), {"worker": "w", "quiet": False, "memory": 4, "client": gone})()
+        with (tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)),
+              patch.object(hr, "config", return_value={}),
+              patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
+              patch.object(hr, "memory_reason", return_value="waiting for memory"),
+              patch.object(hr.time, "sleep"), patch.object(hr.os, "execvp") as launch):
+            self.assertEqual(hr.worker(args, ["build"]), hr.ABANDONED)
+        launch.assert_not_called()
+        stop = lambda child: (child.kill(), child.wait(), hr.ABANDONED)[-1]
+        with patch.object(hr, "stop_job", side_effect=stop):
+            began = time.monotonic()
+            self.assertEqual(hr.supervised(["sleep", "30"], gone), hr.ABANDONED)
+            self.assertLess(time.monotonic() - began, 5)
+
+    def test_shims_follow_heavy_list(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(hr, "SHIM_DIR", Path(directory)):
+            shims = Path(directory)
+            (shims / "stale").symlink_to(hr.SHIM)
+            (shims / "mojo").write_text("someone else's")
+            rules = [{"match": ["uv", "run"]}, {"match": ["mojo", "build"]}, {"match": ["*.sh"]}]
+            with patch.object(hr, "heavy_rules", return_value=rules), patch("sys.stderr", io.StringIO()):
+                hr.sync_shims()
+                hr.sync_shims()
+            self.assertEqual(sorted(p.name for p in shims.iterdir()), ["mojo", "uv"])
+            self.assertEqual((shims / "uv").resolve(), hr.SHIM.resolve())
+            self.assertEqual((shims / "mojo").read_text(), "someone else's")
+
+
+if __name__ == "__main__":
+    unittest.main()

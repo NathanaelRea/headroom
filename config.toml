@@ -1,0 +1,19 @@
+# All sizes use GiB. Leave room for interactive programs and tmpfs.
+desktop_reserve_gib = 6
+default_job_gib = 4
+# Jobs that may run at once. Memory admission still applies to each one, and --quiet jobs run alone.
+max_parallel = 4
+# Delay new work if tasks spend this percentage of time stalled on memory.
+memory_some_avg10_limit = 5
+# A --quiet job starts once a whole quiet_seconds window averages at most quiet_idle_cpus of
+# total load and quiet_core_busy_percent on the busiest core. An ordinary desktop (browser,
+# chat, editor) fits; a pinned core or another job does not.
+quiet_seconds = 10
+quiet_idle_cpus = 1.5
+quiet_core_busy_percent = 50
+# During a timing sample, flag outside activity above this many CPUs on average.
+quiet_external_cpus = 1.5
+
+# Extra variables to forward from the submitting shell (exact names, or a prefix ending in *).
+# Jobs always get HOME, PATH, LANG, LC_*, virtualenv and similar basics. Add more per submission with --env.
+forward_env = ["MOJO_*", "MODULAR_*", "UV_*", "STRUT_PROFILE", "STRUT_MOJO_BIN"]

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Headroom shim, linked into ~/.local/bin by `headroom shims` for programs named in
+# ~/.config/headroom/heavy.toml. Inside an agent's shell, listed heavy commands queue
+# transparently. Everything else, and every non-agent shell, runs the real program.
+name=${0##*/}
+if [ "${HEADROOM_ACTIVE:-}" != 1 ] && { [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || [ -n "${T3CODE_THREAD_ID:-}" ]; }; then
+    exec /usr/bin/python3 "$(dirname -- "$(readlink -f -- "$0")")/../headroom" _shim "$name" "$@"
+fi
+IFS=:
+for dir in $PATH; do
+    if [ -n "$dir" ] && [ -x "$dir/$name" ] && [ ! "$dir/$name" -ef "$0" ]; then
+        exec "$dir/$name" "$@"
+    fi
+done
+echo "headroom: $name not found on PATH" >&2
+exit 127

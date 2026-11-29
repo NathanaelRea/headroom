@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $(uname -sm) == 'Linux x86_64' ]]
+dest="$HOME/.local/lib/headroom/bin"
+mkdir -p "$dest"
+stage=$(mktemp -d "$dest/.install.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+cd "$stage"
+for name in pueue pueued; do
+    curl --fail --silent --show-error --location --retry 2 --output "$name" \
+        "https://github.com/Nukesor/pueue/releases/download/v4.0.5/$name-x86_64-unknown-linux-musl"
+done
+sha256sum -c <<'HASHES'
+5bf543b1861a5e5f449e38a5c6902cbcef473dca4d510023c22ec707b7c9307f  pueue
+de73266add8b61d622bd011a078929a2a788609b7e8511fb07e9162e6977ad7e  pueued
+HASHES
+chmod 755 pueue pueued
+mv pueue pueued "$dest/"

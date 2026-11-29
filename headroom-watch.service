@@ -1,0 +1,7 @@
+[Unit]
+Description=Track Headroom foreground processes
+
+[Service]
+ExecStart=%h/.local/bin/headroom _watch
+ExecStopPost=%h/.local/bin/headroom _watch-cleanup
+Slice=background.slice

@@ -1,0 +1,647 @@
+#!/usr/bin/python3
+"""Headroom: submit heavy work and protect the interactive desktop."""
+import argparse
+from collections import deque
+import fcntl
+import fnmatch
+import json
+import math
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import uuid
+from datetime import datetime
+
+import user_work
+
+HOME = Path.home()
+CONFIG = HOME / ".config/headroom"
+PUEUE = [str(HOME / ".local/lib/headroom/bin/pueue"), "-c", str(CONFIG / "pueue.yml")]
+CONTROL = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "headroom-control"
+GIB = 1024**3
+SCRIPT = Path(__file__).resolve()
+HELP = """headroom run [--quiet] [--memory GiB] [--env NAME] -- COMMAND [ARGS...]
+                                   Queue, stream output, and exit with the job's code.
+headroom [--quiet] [--memory GiB] [--env NAME] -- COMMAND [ARGS...]
+                                   Queue and print the job ID.
+headroom status [--all | ID] | log ID | wait [--timeout SECONDS] ID | cancel ID
+headroom foreground -- COMMAND [ARGS...] | hold | resume
+headroom shims                     Link shims for the programs named in heavy.toml.
+hr user [DURATION | off]           Watch for busy processes for 10m by default.
+hr user --pid PID | -- COMMAND     Share the machine until the selected process exits.
+hr is short for headroom. Submissions print a Pueue job ID. Nested submissions run inline.
+wait exits with the job's code, or 124 if --timeout elapses first (the job keeps running)."""
+# Always forwarded to jobs. Add project variables with forward_env in config.toml.
+BASE_ENV = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_*", "SHELL", "XDG_RUNTIME_DIR",
+            "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH", "LD_LIBRARY_PATH")
+RECENT_DONE = 5
+SHIM = SCRIPT.parent / "shims/headroom-shim"
+SHIM_DIR = HOME / ".local/bin"
+# Exit code when a job's blocking client vanished, so the job was skipped or stopped.
+ABANDONED = 125
+
+
+def positive(value):
+    n = float(value)
+    if not math.isfinite(n) or n <= 0:
+        raise ValueError("expected a positive finite number")
+    return n
+
+
+def config():
+    with (CONFIG / "config.toml").open("rb") as f:
+        raw = tomllib.load(f)
+    forward = raw.pop("forward_env", [])
+    if not isinstance(forward, list) or not all(isinstance(name, str) for name in forward):
+        raise ValueError("forward_env must be a list of variable names")
+    cfg = {k: positive(v) for k, v in raw.items()}
+    cfg["forward_env"] = forward
+    return cfg
+
+
+def heavy_rules():
+    """Machine-local list of commands that agents' shells should queue transparently."""
+    try:
+        with (CONFIG / "heavy.toml").open("rb") as f:
+            rules = tomllib.load(f).get("command", [])
+    except FileNotFoundError:
+        return []
+    for rule in rules:
+        if (not isinstance(rule.get("match"), list) or not rule["match"]
+                or not all(isinstance(x, str) for x in rule["match"])):
+            raise ValueError("each [[command]] in heavy.toml needs match = [\"program\", ...]")
+    return rules
+
+
+def classify(argv, rules):
+    """First rule whose match list is an ordered subsequence of argv. Elements are
+    shell-style globs; the first one is anchored to the program's basename."""
+    if not argv:
+        return None
+    for rule in rules:
+        first, *rest = rule["match"]
+        if not fnmatch.fnmatchcase(os.path.basename(argv[0]), first):
+            continue
+        words = iter(argv[1:])
+        if all(any(fnmatch.fnmatchcase(word, want) for word in words) for want in rest):
+            return rule
+    return None
+
+
+def real_program(name):
+    """The next program called name on PATH that is not a Headroom shim."""
+    for directory in os.get_exec_path():
+        candidate = Path(directory or ".") / name
+        if candidate.is_file() and os.access(candidate, os.X_OK) and candidate.resolve() != SHIM.resolve():
+            return str(candidate)
+    raise ValueError(f"{name} not found on PATH")
+
+
+def shim(name, args):
+    """Entry from shims/headroom-shim for agents: queue a listed heavy command, or run it directly."""
+    real = real_program(name)
+    rule = classify([name, *args], heavy_rules())
+    if rule is None:
+        os.execv(real, [real, *args])
+    options = argparse.Namespace(quiet=bool(rule.get("quiet")), memory=rule.get("memory") and positive(rule["memory"]),
+                                 env=[])
+    return run_blocking(options, [real, *args])
+
+
+def sync_shims():
+    """Link a shim in ~/.local/bin for each program named first in heavy.toml. Remove stale ones."""
+    wanted = {rule["match"][0] for rule in heavy_rules() if not any(c in rule["match"][0] for c in "*?[")}
+    SHIM_DIR.mkdir(parents=True, exist_ok=True)
+    for path in SHIM_DIR.iterdir():
+        if path.is_symlink() and path.resolve() == SHIM.resolve() and path.name not in wanted:
+            path.unlink()
+            print(f"removed shim {path}")
+    for name in sorted(wanted):
+        path = SHIM_DIR / name
+        if path.is_symlink() and path.resolve() == SHIM.resolve():
+            continue
+        if path.exists() or path.is_symlink():
+            print(f"headroom: skipped {name}: {path} already exists", file=sys.stderr)
+            continue
+        path.symlink_to(SHIM)
+        print(f"linked shim {path}")
+    return 0
+
+
+def forwarded(environ, names):
+    """Select variables by exact name, or by prefix for names ending in *."""
+    exact = {n for n in names if not n.endswith("*")}
+    prefixes = tuple(n[:-1] for n in names if n.endswith("*"))
+    return {k: v for k, v in environ.items() if k in exact or k.startswith(prefixes)}
+
+
+def publish(name, content):
+    with tempfile.NamedTemporaryFile(mode="w", dir=CONTROL, delete=False) as f:
+        f.write(content)
+    os.replace(f.name, CONTROL / name)
+
+
+def foreground_active():
+    with (CONTROL / "foreground.lock").open("a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def hold_reason():
+    if (CONTROL / "hold").exists():
+        return "manually held"
+    if foreground_active():
+        return "waiting for foreground tasks to exit"
+    return ""
+
+
+def generation():
+    try:
+        return (CONTROL / "activity").read_text()
+    except FileNotFoundError:
+        return ""
+
+
+def foreground(cmd):
+    # The wrapper owns the shared lock until the foreground command exits.
+    with (CONTROL / "foreground.lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
+        publish("activity", uuid.uuid4().hex)
+        return subprocess.run(cmd, pass_fds=(f.fileno(),)).returncode
+
+
+def own_cgroup():
+    rel = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
+               if line.startswith("0::"))
+    return Path("/sys/fs/cgroup") / rel.lstrip("/")
+
+
+def cgroup_used(group):
+    stats = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
+    return max(0, int((group / "memory.current").read_text()) - int(stats["inactive_file"]))
+
+
+def memory_reason(cfg, need, cgroup, extra_host_gib=0, committed_gib=0):
+    """committed_gib: estimates of already admitted jobs. The part they have not
+    allocated yet is not visible in MemAvailable or memory.current, so count it here."""
+    unspent = max(0, committed_gib * GIB - cgroup_used(cgroup))
+    available = next(int(line.split()[1]) * 1024 / GIB
+                     for line in Path("/proc/meminfo").read_text().splitlines()
+                     if line.startswith("MemAvailable:"))
+    required = need + cfg["desktop_reserve_gib"] + extra_host_gib + unspent / GIB
+    if available < required:
+        return f"{available:.1f} GiB available; {required:.1f} GiB needed including desktop reserve"
+    root = Path("/sys/fs/cgroup")
+    group = cgroup
+    while root in group.parents:
+        current = cgroup_used(group) + unspent
+        for name in ("memory.max", "memory.high"):
+            limit = (group / name).read_text().strip()
+            if limit == "max":
+                continue
+            if int(limit) <= need * GIB:
+                raise ValueError(f"{need:g} GiB request cannot fit under {group.name}/{name}")
+            if int(limit) - current < need * GIB:
+                return f"waiting for {need:g} GiB under {group.name}/{name}"
+        group = group.parent
+    some = Path("/proc/pressure/memory").read_text().splitlines()[0]
+    avg = float(dict(field.split("=") for field in some.split()[1:])["avg10"])
+    if avg >= cfg["memory_some_avg10_limit"]:
+        return f"host memory pressure {avg:.1f}%"
+    return ""
+
+
+def cpu_sample():
+    sample = {}
+    for line in Path("/proc/stat").read_text().splitlines():
+        fields = line.split()
+        if fields[0].startswith("cpu") and fields[0][3:].isdigit():
+            counts = list(map(int, fields[1:9]))
+            sample[fields[0]] = (sum(counts), counts[3] + counts[4])
+    return sample
+
+
+def cpu_load(before, after):
+    """Average load between two samples: (busy CPU-equivalents in total, busiest core's percent)."""
+    if before.keys() != after.keys():
+        return float(len(after)), 100.0
+    usage = []
+    for cpu, (total, idle) in after.items():
+        old_total, old_idle = before[cpu]
+        delta = total - old_total
+        usage.append(100 * (1 - (idle - old_idle) / delta) if delta > 0 else 100)
+    return sum(usage) / 100, max(usage)
+
+
+def quiet_reason(window, cfg):
+    """window holds (monotonic time, cpu_sample) pairs. Judge the whole quiet_seconds span at once,
+    so an ordinary desktop's momentary spikes on single cores do not count as activity."""
+    (began, first), (now, last) = window[0], window[-1]
+    if now - began < cfg["quiet_seconds"]:
+        return "waiting for quiet CPU window"
+    total, busiest = cpu_load(first, last)
+    if total > cfg["quiet_idle_cpus"] or busiest > cfg["quiet_core_busy_percent"]:
+        return f"waiting for quiet CPU (outside load {total:.1f} CPUs, busiest core {busiest:.0f}%)"
+    return ""
+
+
+def usage_sample(cg):
+    fields = Path("/proc/stat").read_text().splitlines()[0].split()
+    # user, nice, system, irq, softirq, steal. Exclude idle, iowait and guest duplicates.
+    busy = sum(int(fields[i]) for i in (1, 2, 3, 6, 7, 8)) / os.sysconf("SC_CLK_TCK")
+    usage = dict(line.split() for line in (cg / "cpu.stat").read_text().splitlines())
+    return time.monotonic(), busy - int(usage["usage_usec"]) / 1_000_000
+
+
+def client_alive(client):
+    """client is "PID:START" for a blocking `headroom run`, or None for a detached submission."""
+    if not client:
+        return True
+    pid, start = map(int, client.split(":"))
+    p = user_work.process(pid)
+    return p is not None and p.start == start
+
+
+def stop_job(child):
+    """The blocking client is gone: stop this job's whole process group (Pueue gives each task its own)."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.killpg(0, signal.SIGTERM)
+    try:
+        child.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        os.killpg(0, signal.SIGKILL)
+    return ABANDONED
+
+
+def supervised(cmd, client):
+    with subprocess.Popen(cmd) as child:
+        while child.poll() is None:
+            if not client_alive(client):
+                return stop_job(child)
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+    return child.returncode
+
+
+def timed_run(cmd, epoch, cg, cfg, client=None):
+    start, outside = usage_sample(cg)
+    disturbed = False
+    with subprocess.Popen(cmd) as child:
+        while child.poll() is None:
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            if not client_alive(client):
+                return stop_job(child)
+            end, sample = usage_sample(cg)
+            # Require a full sampling interval before interpreting accounting jitter.
+            if end - start >= 1:
+                disturbed |= (sample - outside) / (end - start) > cfg["quiet_external_cpus"]
+                start, outside = end, sample
+    if disturbed or generation() != epoch:
+        print("Headroom: foreground activity during timing; sample disturbed.", file=sys.stderr)
+        return child.returncode or 75
+    return child.returncode
+
+
+def ledger():
+    """Live jobs by token. Entries whose worker process has exited are pruned."""
+    directory = CONTROL / "jobs"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    live = {}
+    for path in directory.glob("*.json"):
+        try:
+            entry = user_work.read(path)
+        except ValueError:
+            entry = None
+        p = user_work.process(entry["pid"]) if entry else None
+        if p is None or p.start != entry["start"]:
+            path.unlink(missing_ok=True)
+            continue
+        live[path.stem] = entry
+    return live
+
+
+def order_reason(order, quiet, others):
+    """Quiet benchmarks run alone. Later jobs wait behind a pending quiet benchmark so it can drain the queue."""
+    if any(e["admitted"] and e["quiet"] for e in others.values()):
+        return "quiet benchmark running"
+    if any(e["quiet"] and not e["admitted"] and e["order"] < order for e in others.values()):
+        return "waiting for an earlier quiet benchmark"
+    if quiet and any(e["admitted"] for e in others.values()):
+        return "quiet benchmark waiting for running jobs to finish"
+    return ""
+
+
+def worker(args, cmd):
+    cfg = config()
+    cg = own_cgroup()
+    if cg.name != "headroom.service":
+        raise ValueError("worker must run inside headroom.service")
+    me = user_work.process(os.getpid())
+    entry = {"pid": me.pid, "start": me.start, "order": time.time_ns(), "quiet": args.quiet,
+             "memory": args.memory, "admitted": False, "reason": "starting", "changed": time.time()}
+    path = CONTROL / "jobs" / f"{args.worker}.json"
+    window = deque()
+    prev_epoch = None
+    while True:
+        epoch = generation()
+        # Decide and record admission atomically, so concurrent workers see each other's commitments.
+        with (CONTROL / "admission.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            others = {k: e for k, e in ledger().items() if k != args.worker}
+            reason = hold_reason() or order_reason(entry["order"], args.quiet, others)
+            if not reason:
+                reason = admission_reason(cfg, args, cg, others)
+            if args.quiet:
+                now = time.monotonic()
+                if reason or prev_epoch != epoch:
+                    window.clear()  # Blocked or foreground activity: the quiet span starts over.
+                prev_epoch = epoch
+                window.append((now, cpu_sample()))
+                # Keep the newest sample that is still at least quiet_seconds old as the window start.
+                while len(window) > 2 and now - window[1][0] >= cfg["quiet_seconds"]:
+                    window.popleft()
+                if not reason:
+                    reason = quiet_reason(window, cfg)
+            if (reason or "running") != entry["reason"] or not path.exists():
+                entry.update(admitted=not reason, reason=reason or "running", changed=time.time())
+                user_work.atomic(path, entry)
+        if not reason:
+            break
+        if not client_alive(args.client):
+            return ABANDONED
+        time.sleep(1)
+    os.environ["HEADROOM_ACTIVE"] = "1"
+    if args.quiet:
+        return timed_run(cmd, epoch, cg, cfg, args.client)
+    if args.client:
+        return supervised(cmd, args.client)
+    os.execvp(cmd[0], cmd)
+
+
+def admission_reason(cfg, args, cg, others):
+    reservation = user_work.reserved(CONTROL)
+    if reservation is not None and args.quiet:
+        return "quiet benchmark waiting for user reservation"
+    reserve = reservation["extra_ram"] / GIB if reservation else 0
+    committed = sum(e["memory"] for e in others.values() if e["admitted"])
+    return memory_reason(cfg, args.memory, cg, extra_host_gib=reserve, committed_gib=committed)
+
+
+def snapshot():
+    output = subprocess.check_output([*PUEUE, "status", "--json"])
+    return json.loads(output)["tasks"]
+
+
+def task_state(task):
+    status = task["status"]
+    return status if isinstance(status, str) else next(iter(status))
+
+
+def result_code(task):
+    outcome = task["status"]["Done"]["result"]
+    if outcome == "Success":
+        return 0
+    if isinstance(outcome, dict) and "Failed" in outcome:
+        return int(outcome["Failed"])
+    return 1
+
+
+def status(tasks):
+    now = datetime.now().astimezone()
+    jobs = ledger()
+    admitted = [e for e in jobs.values() if e["admitted"]]
+    print("Admission:", hold_reason() or "open (resource checks at dispatch)",
+          f"| {len(admitted)} running, {sum(e['memory'] for e in admitted):g} GiB committed")
+    reservation = user_work.reserved(CONTROL)
+    if reservation is not None:
+        names = ", ".join(reservation.get("names", [])) or "awaiting process sample"
+        if reservation.get("provisional"):
+            cpus = len(os.sched_getaffinity(0)) / 2
+            print(f"User reservation: provisional {cpus:g} CPUs, {reservation['extra_ram']/GIB:.1f} GiB RAM | {names}")
+        else:
+            print(f"User process: {names} | {reservation['cpu']:.1f} CPUs, {reservation['rss']/GIB:.2f} GiB RSS")
+    for task in tasks:
+        state = task_state(task)
+        detail = task["status"][state] if isinstance(task["status"], dict) else {}
+        start = detail.get("start") if isinstance(detail, dict) else None
+        end = detail.get("end") if isinstance(detail, dict) else None
+        created = datetime.fromisoformat(task["created_at"])
+        wait = (datetime.fromisoformat(start) if start else now) - created
+        env = task["envs"]
+        note = ""
+        job = jobs.get(env.get("HEADROOM_TOKEN")) if state == "Running" else None
+        if job:
+            note = job["reason"]
+            started = datetime.fromtimestamp(job["changed"]).astimezone() if job["admitted"] else now
+            wait = started - created
+        if state == "Done":
+            note = f"exit {result_code(task)}"
+        duration = ""
+        if start:
+            elapsed = (datetime.fromisoformat(end) if end else now) - datetime.fromisoformat(start)
+            duration = f" slot={int(elapsed.total_seconds())}s"
+        print(f'{task["id"]} {state} wait={int(wait.total_seconds())}s{duration} '
+              f'{task["label"] or ""} [{task["path"]}] {note}')
+
+
+def recent(tasks):
+    """Unfinished jobs plus the last few finished ones, oldest first."""
+    tasks = sorted(tasks, key=lambda t: int(t["id"]))
+    done = [t for t in tasks if task_state(t) == "Done"]
+    keep = {id(t) for t in done[-RECENT_DONE:]}
+    return [t for t in tasks if task_state(t) != "Done" or id(t) in keep], max(0, len(done) - RECENT_DONE)
+
+
+def manage(action, ids):
+    if action == "status" and ids in ([], ["--all"]):
+        tasks = list(snapshot().values())
+        hidden = 0
+        if not ids:
+            tasks, hidden = recent(tasks)
+        status(tasks)
+        if hidden:
+            print(f"({hidden} older finished jobs hidden; headroom status --all)")
+        return 0
+    timeout = None
+    if action == "wait" and "--timeout" in ids:
+        at = ids.index("--timeout")
+        if at + 1 >= len(ids):
+            raise ValueError("usage: headroom wait [--timeout SECONDS] ID")
+        timeout = positive(ids[at + 1])
+        ids = ids[:at] + ids[at + 2:]
+    if len(ids) != 1 or not ids[0].isdecimal():
+        raise ValueError(f"usage: headroom {action} ID")
+    key = ids[0]
+    task = snapshot().get(key)
+    if not task:
+        raise ValueError(f"unknown job {key}")
+    if action == "status":
+        status([task])
+    elif action == "log":
+        return subprocess.run([*PUEUE, "log", "--full", key]).returncode
+    elif action == "wait":
+        try:
+            subprocess.run([*PUEUE, "wait", "--quiet", key], check=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            print(f"headroom: job {key} still {task_state(snapshot()[key]).lower()}", file=sys.stderr)
+            return 124
+        return result_code(snapshot()[key])
+    elif task_state(task) == "Queued":
+        return subprocess.run([*PUEUE, "remove", key]).returncode
+    else:
+        return subprocess.run([*PUEUE, "kill", key]).returncode
+    return 0
+
+
+def main(argv):
+    CONTROL.mkdir(mode=0o700, exist_ok=True)
+    if not argv or argv in (["--help"], ["-h"]):
+        print(HELP)
+        return 0
+    action = argv[0]
+    if argv == ["_startup"]:
+        # Pueue restores its group paused after an interrupted job. Our holds
+        # live in the admission worker and remain effective across this restart.
+        slots = str(int(config().get("max_parallel", 1)))
+        for attempt in range(40):
+            result = subprocess.run([*PUEUE, "start", "--group", "default"], capture_output=True)
+            if result.returncode == 0:
+                return subprocess.run([*PUEUE, "parallel", slots, "--group", "default"],
+                                      capture_output=True, check=True).returncode
+            time.sleep(0.25)
+        raise ValueError("could not start Pueue group: " + result.stderr.decode(errors="replace"))
+    if action in ("status", "wait", "log", "cancel"):
+        return manage(action, argv[1:])
+    if argv == ["_watch"]:
+        user_work.watch(CONTROL)
+        return 0
+    if argv == ["_watch-cleanup"]:
+        user_work.quota(CONTROL, user_work.cpu_file(), None)
+        if not user_work.requests(CONTROL):
+            (CONTROL / "observed").unlink(missing_ok=True)
+        return 0
+    if action == "user":
+        return user_work.submit(CONTROL, argv[1:], lambda: publish("activity", uuid.uuid4().hex))
+    if argv == ["hold"]:
+        (CONTROL / "hold").touch()
+        publish("activity", uuid.uuid4().hex)
+        return 0
+    if argv == ["resume"]:
+        (CONTROL / "hold").unlink(missing_ok=True)
+        return 0
+    if argv == ["shims"]:
+        return sync_shims()
+    if action == "_shim" and len(argv) >= 2:
+        return shim(argv[1], argv[2:])
+    if "--" not in argv or argv.index("--") == len(argv) - 1:
+        raise ValueError(HELP)
+    split = argv.index("--")
+    opts, cmd = argv[:split], argv[split + 1:]
+    if opts == ["foreground"]:
+        return foreground(cmd)
+    blocking = opts[:1] == ["run"]
+    parser = argparse.ArgumentParser(prog="headroom run" if blocking else "headroom")
+    parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--memory", type=positive)
+    parser.add_argument("--env", action="append", default=[])
+    parser.add_argument("--worker", help=argparse.SUPPRESS)
+    parser.add_argument("--client", help=argparse.SUPPRESS)
+    args = parser.parse_args(opts[1:] if blocking else opts)
+    if args.worker:
+        return worker(args, cmd)
+    if os.environ.get("HEADROOM_ACTIVE") == "1" and own_cgroup().name == "headroom.service":
+        os.execvp(cmd[0], cmd)
+    if blocking:
+        return run_blocking(args, cmd)
+    print(submit(args, cmd))
+    return 0
+
+
+def submit(args, cmd, client=None):
+    """Add a job to Pueue and return its ID."""
+    token = uuid.uuid4().hex
+    owner = os.getenv("CODEX_THREAD_ID") or os.getenv("CLAUDE_CODE_SESSION_ID") or "local"
+    label = f'{owner} {"quiet " if args.quiet else ""}{shlex.join(cmd)}'
+    # Pueue persists the submission environment. Forward only toolchain context.
+    cfg = config()
+    env = forwarded(os.environ, [*BASE_ENV, *cfg["forward_env"], *args.env])
+    env["HEADROOM_TOKEN"] = token
+    memory = args.memory or cfg["default_job_gib"]
+    call = [*PUEUE, "add", "--print-task-id", "--escape", "--label", label, "--",
+            str(SCRIPT), "--worker", token, "--memory", str(memory)]
+    if args.quiet:
+        call.append("--quiet")
+    if client:
+        call += ["--client", client]
+    result = subprocess.run([*call, "--", *cmd], env=env, stdout=subprocess.PIPE, text=True, check=True)
+    return result.stdout.strip()
+
+
+def log_path(key):
+    shared = json.loads((CONFIG / "pueue.yml").read_text())["shared"]
+    return Path(shared["pueue_directory"]) / "task_logs" / f"{key}.log"
+
+
+def run_blocking(args, cmd):
+    """Behave like running cmd directly: stream its output and return its exit code.
+    If this process is interrupted or killed, the job is cancelled."""
+    me = user_work.process(os.getpid())
+    key = submit(args, cmd, client=f"{me.pid}:{me.start}")
+
+    def interrupted(signum, frame):
+        signal.signal(signum, signal.SIG_IGN)
+        manage("cancel", [key])
+        sys.exit(128 + signum)
+
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, interrupted)
+    waiter = subprocess.Popen([*PUEUE, "wait", "--quiet", key],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    offset = 0
+    path = log_path(key)
+    out = sys.stdout.buffer
+
+    def pump():
+        nonlocal offset
+        try:
+            with path.open("rb") as f:
+                f.seek(offset)
+                data = f.read()
+        except FileNotFoundError:
+            return
+        if data:
+            out.write(data)
+            out.flush()
+            offset += len(data)
+
+    while waiter.poll() is None:
+        pump()
+        try:
+            waiter.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            pass
+    pump()
+    return result_code(snapshot()[key])
+
+
+if __name__ == "__main__":
+    try:
+        code = main(sys.argv[1:])
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        print(f"headroom: {exc}", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(code if code >= 0 else 128 - code)
