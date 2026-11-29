@@ -45,6 +45,8 @@ SHIM = SCRIPT.parent / "shims/headroom-shim"
 SHIM_DIR = HOME / ".local/bin"
 # Exit code when a job's blocking client vanished, so the job was skipped or stopped.
 ABANDONED = 125
+# A stashed caller environment whose job never started is removed after this long.
+STASH_SECONDS = 2 * 24 * 3600
 
 
 def positive(value):
@@ -111,7 +113,7 @@ def shim(name, args):
         os.execv(real, [real, *args])
     options = argparse.Namespace(quiet=bool(rule.get("quiet")), memory=rule.get("memory") and positive(rule["memory"]),
                                  env=[])
-    return run_blocking(options, [real, *args])
+    return run_blocking(options, [real, *args], environ=dict(os.environ))
 
 
 def sync_shims():
@@ -139,6 +141,29 @@ def forwarded(environ, names):
     exact = {n for n in names if not n.endswith("*")}
     prefixes = tuple(n[:-1] for n in names if n.endswith("*"))
     return {k: v for k, v in environ.items() if k in exact or k.startswith(prefixes)}
+
+
+def stash_environment(token, environ):
+    """Keep a shim caller's whole environment for its job, so a queued command sees what a
+    direct run would. Pueue stores each task's environment in its state file, so that copy
+    stays limited to the forwarded names; this one lives in the private runtime directory."""
+    directory = CONTROL / "env"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    for stale in directory.glob("*.json"):
+        try:
+            if time.time() - stale.stat().st_mtime > STASH_SECONDS:
+                stale.unlink()
+        except FileNotFoundError:
+            pass
+    user_work.atomic(directory / f"{token}.json", dict(environ))
+
+
+def take_environment(token):
+    """This job's stashed environment, or None for an explicit submission. Removes the stash."""
+    path = CONTROL / "env" / f"{token}.json"
+    environ = user_work.read(path)
+    path.unlink(missing_ok=True)
+    return environ
 
 
 def publish(name, content):
@@ -382,8 +407,17 @@ def worker(args, cmd):
         if not reason:
             break
         if not client_alive(args.client):
+            take_environment(args.worker)
             return ABANDONED
         time.sleep(1)
+    environ = take_environment(args.worker)
+    if environ is not None:
+        # Queued by a shim: the command gets its caller's environment, not Pueue's subset.
+        token = os.environ.get("HEADROOM_TOKEN")
+        os.environ.clear()
+        os.environ.update(environ)
+        if token:
+            os.environ["HEADROOM_TOKEN"] = token
     os.environ["HEADROOM_ACTIVE"] = "1"
     if args.quiet:
         return timed_run(cmd, epoch, cg, cfg, args.client)
@@ -571,8 +605,9 @@ def main(argv):
     return 0
 
 
-def submit(args, cmd, client=None):
-    """Add a job to Pueue and return its ID."""
+def submit(args, cmd, client=None, environ=None):
+    """Add a job to Pueue and return its ID. environ, when given, is the caller's whole
+    environment, which the job receives in place of the forwarded subset."""
     token = uuid.uuid4().hex
     owner = os.getenv("CODEX_THREAD_ID") or os.getenv("CLAUDE_CODE_SESSION_ID") or "local"
     label = f'{owner} {"quiet " if args.quiet else ""}{shlex.join(cmd)}'
@@ -587,7 +622,13 @@ def submit(args, cmd, client=None):
         call.append("--quiet")
     if client:
         call += ["--client", client]
-    result = subprocess.run([*call, "--", *cmd], env=env, stdout=subprocess.PIPE, text=True, check=True)
+    if environ is not None:
+        stash_environment(token, environ)
+    try:
+        result = subprocess.run([*call, "--", *cmd], env=env, stdout=subprocess.PIPE, text=True, check=True)
+    except BaseException:
+        take_environment(token)
+        raise
     return result.stdout.strip()
 
 
@@ -596,11 +637,11 @@ def log_path(key):
     return Path(shared["pueue_directory"]) / "task_logs" / f"{key}.log"
 
 
-def run_blocking(args, cmd):
+def run_blocking(args, cmd, environ=None):
     """Behave like running cmd directly: stream its output and return its exit code.
     If this process is interrupted or killed, the job is cancelled."""
     me = user_work.process(os.getpid())
-    key = submit(args, cmd, client=f"{me.pid}:{me.start}")
+    key = submit(args, cmd, client=f"{me.pid}:{me.start}", environ=environ)
 
     def interrupted(signum, frame):
         signal.signal(signum, signal.SIG_IGN)

@@ -201,6 +201,73 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(env, {"PATH": "/bin", "LC_ALL": "C", "MOJO_HOME": "/m",
                                "STRUT_MOJO_BIN": "/s", "EXTRA": "1"})
 
+    def test_shim_submission_stashes_the_callers_whole_environment(self):
+        caller = {"PATH": "/bin", "STRUT_THREADS": "1", "SECRET_TOKEN": "x", "CLAUDECODE": "1"}
+        args = type("Args", (), {"quiet": False, "memory": None, "env": []})()
+        with (tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)),
+              patch.dict(hr.os.environ, caller, clear=True),
+              patch.object(hr, "config", return_value={"default_job_gib": 4, "forward_env": []}),
+              patch.object(hr.subprocess, "run") as run):
+            run.return_value.stdout = "7\n"
+            self.assertEqual(hr.submit(args, ["uv", "run", "x"], environ=dict(hr.os.environ)), "7")
+            env = run.call_args.kwargs["env"]
+            token = env.pop("HEADROOM_TOKEN")
+            # Pueue writes this copy to its state file, so it stays limited to the forwarded names.
+            self.assertEqual(env, {"PATH": "/bin"})
+            stash = Path(directory) / "env" / f"{token}.json"
+            self.assertEqual(stash.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(hr.take_environment(token), caller)
+            self.assertFalse(stash.exists())
+            self.assertIsNone(hr.take_environment(token))
+
+    def test_worker_gives_a_shim_job_its_callers_environment(self):
+        args = type("Args", (), {"worker": "w", "quiet": False, "memory": 4, "client": None})()
+        seen = {}
+        pueue = {"PATH": "/pueue", "HEADROOM_TOKEN": "w", "LEFTOVER": "1"}
+        with (tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)),
+              patch.object(hr, "config", return_value={}),
+              patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
+              patch.object(hr, "memory_reason", return_value=""),
+              patch.dict(hr.os.environ, pueue, clear=True),
+              patch.object(hr.os, "execvp", side_effect=lambda *_: seen.update(hr.os.environ))):
+            hr.stash_environment("w", {"PATH": "/caller", "STRUT_THREADS": "1"})
+            hr.worker(args, ["build"])
+            self.assertEqual(seen, {"PATH": "/caller", "STRUT_THREADS": "1", "HEADROOM_TOKEN": "w",
+                                    "HEADROOM_ACTIVE": "1"})
+            # An explicit submission has no stash and keeps the environment Pueue gave it.
+            seen.clear()
+            hr.os.environ.clear()
+            hr.os.environ.update(pueue)
+            hr.worker(args, ["build"])
+            self.assertEqual(seen, {**pueue, "HEADROOM_ACTIVE": "1"})
+
+    def test_stash_is_removed_when_its_job_never_starts(self):
+        args = type("Args", (), {"quiet": False, "memory": None, "env": []})()
+        failed = subprocess.CalledProcessError(1, "pueue")
+        with (tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)),
+              patch.object(hr, "config", return_value={"default_job_gib": 4, "forward_env": []}),
+              patch.object(hr.subprocess, "run", side_effect=failed)):
+            stashes = lambda: sorted(p.name for p in (Path(directory) / "env").glob("*.json"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                hr.submit(args, ["x"], environ={"A": "1"})
+            self.assertEqual(stashes(), [])
+            # A job cancelled while queued leaves its stash behind; the next submission prunes old ones.
+            hr.stash_environment("cancelled", {"A": "1"})
+            old = time.time() - hr.STASH_SECONDS - 60
+            os.utime(Path(directory) / "env/cancelled.json", (old, old))
+            hr.stash_environment("fresh", {"A": "1"})
+            self.assertEqual(stashes(), ["fresh.json"])
+        gone = "1:0"
+        waiting = type("Args", (), {"worker": "w", "quiet": False, "memory": 4, "client": gone})()
+        with (tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)),
+              patch.object(hr, "config", return_value={}),
+              patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
+              patch.object(hr, "memory_reason", return_value="waiting for memory"),
+              patch.object(hr.time, "sleep")):
+            hr.stash_environment("w", {"A": "1"})
+            self.assertEqual(hr.worker(waiting, ["build"]), hr.ABANDONED)
+            self.assertEqual(list((Path(directory) / "env").glob("*.json")), [])
+
     def test_nested_submission_runs_inline(self):
         with (patch.dict(hr.os.environ, {"HEADROOM_ACTIVE": "1"}),
               patch.object(hr, "own_cgroup", return_value=Path("/x/headroom.service")),
@@ -265,6 +332,8 @@ class TransparentTests(unittest.TestCase):
             self.assertEqual(hr.shim("uv", ["run", "run_tests.py"]), 3)
             options, cmd = queued.call_args.args
             self.assertEqual((options.memory, options.quiet, cmd), (6, False, ["/usr/bin/uv", "run", "run_tests.py"]))
+            # A queued command must see the environment a direct run would.
+            self.assertEqual(queued.call_args.kwargs["environ"], dict(hr.os.environ))
 
     def test_shell_shim_passes_through_outside_agents_and_inside_jobs(self):
         with tempfile.TemporaryDirectory() as directory:
