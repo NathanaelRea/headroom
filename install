@@ -20,7 +20,7 @@ link() {
 }
 link "$repo/headroom" "$bin/headroom"
 link "$repo/headroom" "$bin/hr"
-for unit in headroom.service headroom-watch.service headroom-watch.path; do
+for unit in headroom.service headroom-timeline.service headroom-watch.service headroom-watch.path; do
     link "$repo/$unit" "$units/$unit"
 done
 if [[ ! -e "$conf/config.toml" ]]; then cp config.toml "$conf/config.toml"; fi
@@ -35,6 +35,6 @@ Path(config).write_text(json.dumps({"shared": {"pueue_directory": state, "runtim
 PY
 fi
 systemctl --user daemon-reload
-systemctl --user enable --now headroom.service headroom-watch.path
+systemctl --user enable --now headroom.service headroom-watch.path headroom-timeline.service
 
 ./headroom shims

@@ -1,0 +1,15 @@
+[Unit]
+Description=Record Headroom queue and admission history
+BindsTo=headroom.service
+After=headroom.service
+PartOf=headroom.service
+
+[Service]
+ExecStart=%h/.local/bin/headroom _timeline
+Restart=on-failure
+RestartSec=2
+Slice=background.slice
+UMask=0077
+
+[Install]
+WantedBy=headroom.service

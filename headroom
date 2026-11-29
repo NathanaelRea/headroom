@@ -7,8 +7,10 @@ import fnmatch
 import json
 import math
 import os
+import resource
 from pathlib import Path
 import shlex
+import sqlite3
 import signal
 import subprocess
 import sys
@@ -18,10 +20,13 @@ import tomllib
 import uuid
 from datetime import datetime
 
+from types import SimpleNamespace
+
 import user_work
 
 HOME = Path.home()
 CONFIG = HOME / ".config/headroom"
+HISTORY = HOME / ".local/state/headroom/history"
 PUEUE = [str(HOME / ".local/lib/headroom/bin/pueue"), "-c", str(CONFIG / "pueue.yml")]
 CONTROL = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "headroom-control"
 GIB = 1024**3
@@ -31,7 +36,9 @@ HELP = """headroom run [--quiet] [--memory GiB] [--env NAME] -- COMMAND [ARGS...
 headroom [--quiet] [--memory GiB] [--env NAME] -- COMMAND [ARGS...]
                                    Queue and print the job ID.
 headroom status [--all | ID] | log ID | wait [--timeout SECONDS] ID | cancel ID
+headroom history [--quiet] [--details | --json]  Show recorded commands and wait reasons.
 headroom foreground -- COMMAND [ARGS...] | hold | resume
+headroom timeline [--json]         Review shared scheduler samples and extra-slot opportunities.
 headroom shims                     Link shims for the programs named in heavy.toml.
 hr user [DURATION | off]           Watch for busy processes for 10m by default.
 hr user --pid PID | -- COMMAND     Share the machine until the selected process exits.
@@ -166,6 +173,24 @@ def take_environment(token):
     return environ
 
 
+def activity(kind):
+    value = uuid.uuid4().hex
+    publish("activity-" + kind, value)
+    publish("activity", value)
+
+
+def activity_marks():
+    return {kind: activity_mark(kind)
+            for kind in ("foreground", "hold", "reservation")}
+
+
+def activity_mark(kind):
+    try:
+        return (CONTROL / ("activity-" + kind)).read_text()
+    except FileNotFoundError:
+        return ""
+
+
 def publish(name, content):
     with tempfile.NamedTemporaryFile(mode="w", dir=CONTROL, delete=False) as f:
         f.write(content)
@@ -200,7 +225,7 @@ def foreground(cmd):
     # The wrapper owns the shared lock until the foreground command exits.
     with (CONTROL / "foreground.lock").open("a") as f:
         fcntl.flock(f, fcntl.LOCK_SH)
-        publish("activity", uuid.uuid4().hex)
+        activity("foreground")
         return subprocess.run(cmd, pass_fds=(f.fileno(),)).returncode
 
 
@@ -215,6 +240,14 @@ def cgroup_used(group):
     return max(0, int((group / "memory.current").read_text()) - int(stats["inactive_file"]))
 
 
+class WaitReason(str):
+    def __new__(cls, message, category, shortfall=None):
+        reason = super().__new__(cls, message)
+        reason.category = category
+        reason.shortfall = shortfall
+        return reason
+
+
 def memory_reason(cfg, need, cgroup, extra_host_gib=0, committed_gib=0):
     """committed_gib: estimates of already admitted jobs. The part they have not
     allocated yet is not visible in MemAvailable or memory.current, so count it here."""
@@ -224,7 +257,8 @@ def memory_reason(cfg, need, cgroup, extra_host_gib=0, committed_gib=0):
                      if line.startswith("MemAvailable:"))
     required = need + cfg["desktop_reserve_gib"] + extra_host_gib + unspent / GIB
     if available < required:
-        return f"{available:.1f} GiB available; {required:.1f} GiB needed including desktop reserve"
+        return WaitReason(f"{available:.1f} GiB available; {required:.1f} GiB needed including desktop reserve",
+                          "host_memory", required - available)
     root = Path("/sys/fs/cgroup")
     group = cgroup
     while root in group.parents:
@@ -236,12 +270,13 @@ def memory_reason(cfg, need, cgroup, extra_host_gib=0, committed_gib=0):
             if int(limit) <= need * GIB:
                 raise ValueError(f"{need:g} GiB request cannot fit under {group.name}/{name}")
             if int(limit) - current < need * GIB:
-                return f"waiting for {need:g} GiB under {group.name}/{name}"
+                return WaitReason(f"waiting for {need:g} GiB under {group.name}/{name}",
+                                  f"{group.name}/{name}", (need * GIB + current - int(limit)) / GIB)
         group = group.parent
     some = Path("/proc/pressure/memory").read_text().splitlines()[0]
     avg = float(dict(field.split("=") for field in some.split()[1:])["avg10"])
     if avg >= cfg["memory_some_avg10_limit"]:
-        return f"host memory pressure {avg:.1f}%"
+        return WaitReason(f"host memory pressure {avg:.1f}%", "memory_pressure")
     return ""
 
 
@@ -275,7 +310,8 @@ def quiet_reason(window, cfg):
         return "waiting for quiet CPU window"
     total, busiest = cpu_load(first, last)
     if total > cfg["quiet_idle_cpus"] or busiest > cfg["quiet_core_busy_percent"]:
-        return f"waiting for quiet CPU (outside load {total:.1f} CPUs, busiest core {busiest:.0f}%)"
+        return WaitReason(f"waiting for quiet CPU (outside load {total:.1f} CPUs, busiest core {busiest:.0f}%)",
+                          "quiet_cpu_busy")
     return ""
 
 
@@ -307,7 +343,166 @@ def stop_job(child):
     return ABANDONED
 
 
-def supervised(cmd, client):
+def host_ticks():
+    with open("/proc/stat") as stat:
+        counts = list(map(int, stat.readline().split()[1:9]))
+    return sum(counts), counts[3] + counts[4]
+
+
+class Backlog:
+    """Cache the queue portion between Pueue state changes. Admission can change independently."""
+    def __init__(self, token):
+        self.token = token
+        self.version = None
+        self.state_path = None
+
+    def counts(self):
+        try:
+            if self.state_path is None:
+                shared = json.loads((CONFIG / "pueue.yml").read_text())["shared"]
+                self.state_path = Path(shared["pueue_directory"]) / "state.json"
+            stat = self.state_path.stat()
+            version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if version != self.version:
+                state = json.loads(self.state_path.read_bytes())
+                queued = 0
+                running = []
+                for task in state["tasks"].values():
+                    token = task["envs"].get("HEADROOM_TOKEN")
+                    if not token or token == self.token:
+                        continue
+                    status = task_state(task)
+                    if status == "Queued":
+                        queued += 1
+                    elif status == "Running":
+                        running.append(token)
+                self.queued, self.running, self.version = queued, running, version
+            waiting = 0
+            for token in self.running:
+                job = user_work.read(CONTROL / "jobs" / f"{token}.json")
+                if job and not job["admitted"]:
+                    waiting += 1
+            return self.queued, waiting
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+
+class HostUsage:
+    def __init__(self, backlog=None):
+        self.backlog = backlog
+        self.counts = backlog.counts() if backlog else None
+        self.low_known = self.low_queued = self.low_waiting = self.low_backlog = 0
+        self.previous = host_ticks()
+        self.last = time.perf_counter()
+        self.busy = self.total = self.seconds = self.low_seconds = 0
+        self.opening = None
+
+    def sample(self, final=False):
+        current = host_ticks()
+        now = time.perf_counter()
+        total = current[0] - self.previous[0]
+        if total <= 0:
+            return
+        busy = total - (current[1] - self.previous[1])
+        elapsed = now - self.last
+        self.previous, self.last = current, now
+        percent = 100 * busy / total
+        if self.opening is None:
+            self.opening = percent
+        self.total += total
+        self.busy += busy
+        self.seconds += elapsed
+        if percent < 50:
+            self.low_seconds += elapsed
+            if self.counts is not None:
+                queued, waiting = self.counts
+                self.low_known += elapsed
+                if queued:
+                    self.low_queued += elapsed
+                if waiting:
+                    self.low_waiting += elapsed
+                if queued or waiting:
+                    self.low_backlog += elapsed
+        if self.backlog and not final:
+            self.counts = self.backlog.counts()
+
+
+def tree_rss_bytes(cg, root_pid):
+    """Sum RSS of the live command and its descendants in the worker's cgroup."""
+    try:
+        pids = (cg / "cgroup.procs").read_text().split()
+    except OSError:
+        return None
+    children = {}
+    pages = {}
+    for pid in set(map(int, pids)):
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+            parent, rss = int(fields[1]), int(fields[21])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(parent, []).append(pid)
+        pages[pid] = rss
+    if root_pid not in pages:
+        return None
+    pending = [root_pid]
+    total = 0
+    while pending:
+        pid = pending.pop()
+        total += pages[pid]
+        pending.extend(children.get(pid, ()))
+    return total * os.sysconf("SC_PAGE_SIZE")
+
+
+def throttle_count(cg):
+    try:
+        stats = dict(line.split() for line in (cg / "cpu.stat").read_text().splitlines())
+        return int(stats["nr_throttled"])
+    except (KeyError, OSError, ValueError):
+        return None
+
+
+def save_usage(record):
+    try:
+        HISTORY.mkdir(parents=True, exist_ok=True, mode=0o700)
+        user_work.atomic(HISTORY / (record["token"] + ".json"), record)
+    except OSError as exc:
+        print(f"headroom: could not save usage history: {exc}", file=sys.stderr)
+
+
+def history(as_json, quiet_only=False, details=False):
+    records = sorted((user_work.read(path) for path in HISTORY.glob("*.json")),
+                     key=lambda row: row.get("started") or row["canceled_at"])
+    if quiet_only:
+        records = [row for row in records if row["quiet"]]
+    if as_json:
+        print(json.dumps(records))
+        return 0
+    print("STARTED              WAIT(s)  RUN(s)  OPEN%  HOST%  UNDER50%  BACKLOG/LOW%  JOB CPUs   JOB%  PEAK MiB  REQ GiB  MODE   EXIT  COMMAND")
+    for row in records:
+        def fmt(key, width):
+            value = row.get(key)
+            return f"{value:{width}.1f}" if value is not None else "-".rjust(width)
+        start = datetime.fromtimestamp(row.get("started") or row["canceled_at"]).isoformat(timespec="seconds")
+        peak = row.get("peak_rss_bytes")
+        peak_mib = f"{peak / 2**20:9.1f}" if peak is not None else "        -"
+        print(start, fmt("wait_seconds", 8), fmt("run_seconds", 7), fmt("opening_host_pct", 6),
+              fmt("host_pct", 6), fmt("time_under_50_pct", 9), fmt("backlog_pct_of_low", 13), fmt("job_cpus", 9),
+              fmt("job_host_cpu_pct", 6), peak_mib, fmt("memory_gib", 8), "quiet" if row["quiet"] else "batch",
+              (f"{row['exit_code']:5}" if row.get("started") else "CANCEL"), shlex.join(row["command"]))
+        if details:
+            if row.get("wait_seconds_by_reason"):
+                print("  Waits:", ", ".join(f"{key} {seconds:.1f}s"
+                                             for key, seconds in row["wait_seconds_by_reason"].items()))
+            for limit, shortfall in row.get("max_memory_shortfall_gib", {}).items():
+                print(f"  {limit} maximum shortfall: {shortfall:.2f} GiB")
+            diag = row.get("quiet_diagnostics")
+            if diag:
+                print("  Quiet:", json.dumps(diag))
+    return 0
+
+
+def supervised(cmd, client, sample=None):
     with subprocess.Popen(cmd) as child:
         while child.poll() is None:
             if not client_alive(client):
@@ -316,12 +511,20 @@ def supervised(cmd, client):
                 child.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 pass
+            if sample and child.returncode is None:
+                sample(child.pid)
     return child.returncode
 
 
-def timed_run(cmd, epoch, cg, cfg, client=None):
+def timed_run(cmd, epoch, cg, cfg, client=None, observe=None, diagnostics=None):
+    info = diagnostics if diagnostics is not None else {}
+    marks = info.pop("initial_marks", None) or activity_marks()
+    info.update(outside_cpu_limit=cfg["quiet_external_cpus"], allowed_cpus_at_launch=len(os.sched_getaffinity(0)),
+                max_outside_cpus=None, outside_busy_seconds=0.0, observed_child_cpu_counts=[])
     start, outside = usage_sample(cg)
+    initial_time, initial_outside = start, outside
     disturbed = False
+    abandoned = False
     with subprocess.Popen(cmd) as child:
         while child.poll() is None:
             try:
@@ -329,13 +532,37 @@ def timed_run(cmd, epoch, cg, cfg, client=None):
             except subprocess.TimeoutExpired:
                 pass
             if not client_alive(client):
-                return stop_job(child)
+                stop_job(child)
+                abandoned = True
+                break
+            if child.returncode is None:
+                try:
+                    count = len(os.sched_getaffinity(child.pid))
+                    if count not in info["observed_child_cpu_counts"]:
+                        info["observed_child_cpu_counts"].append(count)
+                except OSError:
+                    pass
+                if observe:
+                    observe(child.pid)
             end, sample = usage_sample(cg)
             # Require a full sampling interval before interpreting accounting jitter.
             if end - start >= 1:
-                disturbed |= (sample - outside) / (end - start) > cfg["quiet_external_cpus"]
+                load = max(0, (sample - outside) / (end - start))
+                info["max_outside_cpus"] = max(info["max_outside_cpus"] or 0, load)
+                if load > cfg["quiet_external_cpus"]:
+                    disturbed = True
+                    info["outside_busy_seconds"] += end - start
                 start, outside = end, sample
-    if disturbed or generation() != epoch:
+    end, sample = usage_sample(cg)
+    info["average_outside_cpus"] = max(0, (sample - initial_outside) / (end - initial_time)) if end > initial_time else None
+    info["activity_events"] = [kind for kind, value in activity_marks().items() if value != marks[kind]]
+    info["disturbance_reasons"] = (["outside_cpu"] if disturbed else []) + info["activity_events"]
+    if generation() != epoch and not info["activity_events"]:
+        info["disturbance_reasons"].append("activity_changed")
+    if abandoned:
+        info["client_disappeared"] = True
+        return ABANDONED
+    if info["disturbance_reasons"]:
         print("Headroom: foreground activity during timing; sample disturbed.", file=sys.stderr)
         return child.returncode or 75
     return child.returncode
@@ -370,6 +597,149 @@ def order_reason(order, quiet, others):
     return ""
 
 
+class AdmissionCanceled(Exception):
+    pass
+
+
+def save_canceled(token, command, quiet, memory, submitted, waits, shortfalls):
+    now = time.time()
+    save_usage(dict(token=token, command=command, quiet=quiet, memory_gib=memory,
+                    submitted=submitted, started=None, canceled_at=now, outcome="canceled_before_launch",
+                    wait_seconds=now - submitted if submitted is not None else None,
+                    wait_seconds_by_reason=waits, max_memory_shortfall_gib=shortfalls, exit_code=None))
+
+
+def task_request(task):
+    token = task.get("envs", {}).get("HEADROOM_TOKEN")
+    if not token:
+        return None
+    try:
+        argv = shlex.split(task["command"])
+        split = argv.index("--")
+        opts = argv[1:split]
+        if not isinstance(token, str) or not token.isalnum() or opts[opts.index("--worker") + 1] != token:
+            return None
+        return SimpleNamespace(token=token, quiet="--quiet" in opts, command=argv[split + 1:],
+                               memory=float(opts[opts.index("--memory") + 1]))
+    except (IndexError, KeyError, ValueError):
+        return None
+
+
+def scheduler_sample(tasks, group, cg, cfg):
+    active = [task for task in tasks.values() if task.get("group") == "default"]
+    queued = [task for task in active if task_state(task) == "Queued"]
+    running = [task for task in active if task_state(task) in ("Running", "Paused")]
+    if not queued and not running:
+        return None
+    # Read the same admission ledger and apply the same gates as a newly dispatched worker.
+    with (CONTROL / "admission.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        jobs = ledger()
+        executing = [token for token, job in jobs.items() if job["admitted"]]
+        row = dict(slot_limit=group["parallel_tasks"], occupied_slots=len(running),
+                   executing=len(executing), executing_tokens=executing, queue_depth=len(queued), next_job=None,
+                   would_admit=None, reason=None)
+        if not queued:
+            return row
+        candidate = min(queued, key=lambda task: (-task["priority"], int(task["id"])))
+        req = task_request(candidate)
+        row["next_job"] = candidate["id"]
+        if req is None:
+            row["reason"] = "unknown worker request"
+            return row
+        row.update(next_token=req.token, next_memory_gib=req.memory, next_quiet=req.quiet)
+        if candidate.get("dependencies"):
+            row["reason"] = "dependency eligibility unverified"
+            return row
+        if group["status"] != "Running":
+            reason = "group paused"
+        elif {t["envs"].get("HEADROOM_TOKEN") for t in running} != set(jobs):
+            row["reason"] = "worker transition or untracked slot"
+            return row
+        else:
+            reason = hold_reason() or order_reason(time.time_ns(), req.quiet, jobs)
+            if not reason:
+                try:
+                    reason = admission_reason(cfg, req, cg, jobs)
+                except ValueError as exc:
+                    reason = str(exc)
+            if not reason and req.quiet:
+                reason = "waiting for quiet CPU window"
+        row.update(would_admit=not reason, reason=str(reason) or None)
+        return row
+
+
+def timeline_db():
+    return HISTORY.parent / "scheduler.sqlite3"
+
+
+def monitor_scheduler():
+    state_path = Path(json.loads((CONFIG / "pueue.yml").read_text())["shared"]["pueue_directory"]) / "state.json"
+    cg = own_cgroup().parent / "headroom.service"
+    cfg_version = None
+    db = timeline_db()
+    db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    version = None
+    pending = None
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS samples (started REAL, seconds REAL, host_pct REAL, state TEXT)")
+        while True:
+            now, clock, ticks = time.time(), time.monotonic(), host_ticks()
+            if pending:
+                wall, began, (total, idle), row = pending
+                delta = ticks[0] - total
+                pct = 100 * (1 - (ticks[1] - idle) / delta) if delta > 0 else None
+                conn.execute("INSERT INTO samples VALUES (?,?,?,?)",
+                             (wall, clock - began, pct, json.dumps(row)))
+                conn.commit()
+            pending = None
+            try:
+                stat = state_path.stat()
+                fingerprint = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                if fingerprint != version:
+                    state = json.loads(state_path.read_bytes())
+                    tasks = {k: t for k, t in state["tasks"].items()
+                             if task_state(t) in ("Queued", "Running", "Paused")}
+                    group = state["groups"]["default"]
+                    version = fingerprint
+                if tasks:
+                    cfg_stat = (CONFIG / "config.toml").stat().st_mtime_ns
+                    if cfg_stat != cfg_version:
+                        cfg, cfg_version = config(), cfg_stat
+                row = scheduler_sample(tasks, group, cg, cfg) if tasks else None
+                if row:
+                    pending = (now, clock, ticks, row)
+            except (FileNotFoundError, KeyError, json.JSONDecodeError):
+                version = None
+            time.sleep(2)
+
+
+def timeline_history(as_json):
+    seconds = observed = 0.0
+    if as_json:
+        print("[", end="")
+    db = timeline_db()
+    if db.exists():
+        with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as conn:
+            for i, (started, duration, cpu, data) in enumerate(conn.execute(
+                    "SELECT started, seconds, host_pct, state FROM samples ORDER BY rowid")):
+                row = json.loads(data)
+                if as_json:
+                    print(("," if i else "") + json.dumps(dict(started=started, seconds=duration,
+                                                               host_pct=cpu, **row)), end="")
+                if cpu is not None and cpu < 50 and row["occupied_slots"] >= row["slot_limit"] and row["queue_depth"]:
+                    if row["would_admit"] is not None:
+                        observed += duration
+                        if row["would_admit"]:
+                            seconds += duration
+    if as_json:
+        print("]")
+    else:
+        print(f"Low CPU with full slots and queued work: {observed:.1f}s with known eligibility")
+        print(f"Next command passed admission checks for an extra slot: {seconds:.1f}s")
+    return 0
+
+
 def worker(args, cmd):
     cfg = config()
     cg = own_cgroup()
@@ -381,35 +751,72 @@ def worker(args, cmd):
     path = CONTROL / "jobs" / f"{args.worker}.json"
     window = deque()
     prev_epoch = None
-    while True:
-        epoch = generation()
-        # Decide and record admission atomically, so concurrent workers see each other's commitments.
-        with (CONTROL / "admission.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            others = {k: e for k, e in ledger().items() if k != args.worker}
-            reason = hold_reason() or order_reason(entry["order"], args.quiet, others)
-            if not reason:
-                reason = admission_reason(cfg, args, cg, others)
-            if args.quiet:
-                now = time.monotonic()
-                if reason or prev_epoch != epoch:
-                    window.clear()  # Blocked or foreground activity: the quiet span starts over.
-                prev_epoch = epoch
-                window.append((now, cpu_sample()))
-                # Keep the newest sample that is still at least quiet_seconds old as the window start.
-                while len(window) > 2 and now - window[1][0] >= cfg["quiet_seconds"]:
-                    window.popleft()
+    waiting = None
+    last_reason = None
+    wait_seconds = {}
+    shortfalls = {}
+    wait_start = time.perf_counter()
+    submitted = getattr(args, "submitted", None)
+    if submitted is not None:
+        wait_seconds["pueue_slot"] = max(0, entry["order"] / 1e9 - submitted)
+
+    def canceled(signum, frame):
+        raise AdmissionCanceled
+
+    previous_handler = signal.signal(signal.SIGTERM, canceled)
+    try:
+        while True:
+            epoch = generation()
+            marks = activity_marks() if args.quiet else None
+            # Decide and record admission atomically, so concurrent workers see each other's commitments.
+            with (CONTROL / "admission.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                others = {k: e for k, e in ledger().items() if k != args.worker}
+                reason = hold_reason() or order_reason(entry["order"], args.quiet, others)
                 if not reason:
-                    reason = quiet_reason(window, cfg)
-            if (reason or "running") != entry["reason"] or not path.exists():
-                entry.update(admitted=not reason, reason=reason or "running", changed=time.time())
-                user_work.atomic(path, entry)
-        if not reason:
-            break
-        if not client_alive(args.client):
-            take_environment(args.worker)
-            return ABANDONED
-        time.sleep(1)
+                    reason = admission_reason(cfg, args, cg, others)
+                if args.quiet:
+                    now = time.monotonic()
+                    if reason or prev_epoch != epoch:
+                        window.clear()  # Blocked or foreground activity: the quiet span starts over.
+                    prev_epoch = epoch
+                    window.append((now, cpu_sample()))
+                    # Keep the newest sample that is still at least quiet_seconds old as the window start.
+                    while len(window) > 2 and now - window[1][0] >= cfg["quiet_seconds"]:
+                        window.popleft()
+                    if not reason:
+                        reason = quiet_reason(window, cfg)
+                now_wait = time.perf_counter()
+                if last_reason:
+                    key = getattr(last_reason, "category", str(last_reason))
+                    wait_seconds[key] = wait_seconds.get(key, 0) + now_wait - wait_start
+                wait_start = now_wait
+                last_reason = reason or last_reason
+                if getattr(reason, "shortfall", None) is not None:
+                    shortfalls[reason.category] = max(shortfalls.get(reason.category, 0), reason.shortfall)
+                if ((reason or "running") != entry["reason"] or not path.exists()
+                        or entry.get("max_memory_shortfall_gib") != shortfalls):
+                    entry.update(admitted=not reason, reason=reason or "running", changed=time.time(),
+                                 wait_category=getattr(reason, "category", str(reason)),
+                                 wait_seconds_by_reason=dict(wait_seconds), max_memory_shortfall_gib=dict(shortfalls))
+                    user_work.atomic(path, entry)
+            if not reason:
+                break
+            if not client_alive(args.client):
+                raise AdmissionCanceled
+            waiting = HostUsage()
+            time.sleep(1)
+    except AdmissionCanceled:
+        if last_reason:
+            key = getattr(last_reason, "category", str(last_reason))
+            wait_seconds[key] = wait_seconds.get(key, 0) + time.perf_counter() - wait_start
+        take_environment(args.worker)
+        save_canceled(args.worker, cmd, args.quiet, args.memory, submitted, wait_seconds, shortfalls)
+        return ABANDONED
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
+    if waiting:
+        waiting.sample()
     environ = take_environment(args.worker)
     if environ is not None:
         # Queued by a shim: the command gets its caller's environment, not Pueue's subset.
@@ -419,11 +826,59 @@ def worker(args, cmd):
         if token:
             os.environ["HEADROOM_TOKEN"] = token
     os.environ["HEADROOM_ACTIVE"] = "1"
+    try:
+        quota = (cg / "cpu.max").read_text().strip()
+    except OSError:
+        quota = None
+    throttle_start = throttle_count(cg)
+    started = time.time()
+    began = time.perf_counter()
+    usage = HostUsage(Backlog(args.worker))
+    sampled_peak = None
+
+    def observe(pid):
+        nonlocal sampled_peak
+        usage.sample()
+        rss = tree_rss_bytes(cg, pid)
+        if rss is not None:
+            sampled_peak = max(sampled_peak or 0, rss)
+
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    diagnostics = {"initial_marks": marks} if args.quiet else None
     if args.quiet:
-        return timed_run(cmd, epoch, cg, cfg, args.client)
-    if args.client:
-        return supervised(cmd, args.client)
-    os.execvp(cmd[0], cmd)
+        code = timed_run(cmd, epoch, cg, cfg, args.client, observe, diagnostics)
+    else:
+        code = supervised(cmd, args.client, observe)
+    usage.sample(final=True)
+    elapsed = time.perf_counter() - began
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    # A fresh worker reaps only this job. Linux ru_maxrss is the largest
+    # individual process high-water mark propagated by waits, in KiB.
+    process_peak = after.ru_maxrss * 1024
+    cpu = after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime
+    throttle_end = throttle_count(cg)
+    submitted = getattr(args, "submitted", None)
+    save_usage(dict(token=args.worker, command=cmd, started=started, submitted=submitted,
+                    wait_seconds_by_reason=wait_seconds, max_memory_shortfall_gib=shortfalls,
+                    quiet_diagnostics=diagnostics, cpu_max_at_start=quota, last_wait_reason=last_reason,
+                    prelaunch_host_pct=waiting.opening if waiting else None,
+                    service_throttled_periods=(throttle_end - throttle_start
+                                               if None not in (throttle_start, throttle_end) else None),
+                    peak_rss_bytes=max(process_peak, sampled_peak or 0),
+                    max_process_rss_bytes=process_peak, sampled_tree_peak_rss_bytes=sampled_peak,
+                    quiet=args.quiet, memory_gib=args.memory, run_seconds=elapsed,
+                    wait_seconds=started - submitted if submitted is not None else None,
+                    admission_seconds=started - entry["order"] / 1e9,
+                    opening_host_pct=usage.opening, host_pct=100 * usage.busy / usage.total if usage.total else None,
+                    time_under_50_pct=100 * usage.low_seconds / usage.seconds if usage.seconds else None,
+                    low_queue_known_seconds=usage.low_known, low_host_seconds=usage.low_seconds,
+                    low_with_slot_queue_seconds=usage.low_queued,
+                    low_with_admission_wait_seconds=usage.low_waiting,
+                    low_with_backlog_seconds=usage.low_backlog,
+                    backlog_pct_of_low=100 * usage.low_backlog / usage.low_known if usage.low_known else None,
+                    job_host_cpu_pct=100 * cpu / elapsed / os.cpu_count() if os.cpu_count() else None,
+                    job_cpu_seconds=cpu, job_cpus=cpu / elapsed, exit_code=code if code >= 0 else 128 - code))
+    return code
 
 
 def admission_reason(cfg, args, cg, others):
@@ -535,9 +990,36 @@ def manage(action, ids):
             return 124
         return result_code(snapshot()[key])
     elif task_state(task) == "Queued":
-        return subprocess.run([*PUEUE, "remove", key]).returncode
+        code = subprocess.run([*PUEUE, "remove", key]).returncode
+        request = task_request(task)
+        if code == 0 and request:
+            submitted = datetime.fromisoformat(task["created_at"]).timestamp()
+            save_canceled(request.token, request.command, request.quiet, request.memory, submitted,
+                          {"pueue_slot": max(0, time.time() - submitted)}, {})
+            take_environment(request.token)
+        return code
     else:
-        return subprocess.run([*PUEUE, "kill", key]).returncode
+        request = task_request(task)
+        if request is None:
+            return subprocess.run([*PUEUE, "kill", key]).returncode
+        with (CONTROL / "admission.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            job = user_work.read(CONTROL / "jobs" / f"{request.token}.json")
+            code = subprocess.run([*PUEUE, "kill", key]).returncode
+            if code == 0 and task_state(task) in ("Running", "Paused") and not (job and job["admitted"]) and not (HISTORY / f"{request.token}.json").exists():
+                submitted = datetime.fromisoformat(task["created_at"]).timestamp()
+                now = time.time()
+                if job:
+                    waits = dict(job.get("wait_seconds_by_reason", {}))
+                    category = job.get("wait_category", job["reason"])
+                    waits[category] = waits.get(category, 0) + max(0, now - job["changed"])
+                    waits.setdefault("pueue_slot", max(0, job["order"] / 1e9 - submitted))
+                else:
+                    waits = {"before_worker_registration": max(0, now - submitted)}
+                save_canceled(request.token, request.command, request.quiet, request.memory, submitted,
+                              waits, job.get("max_memory_shortfall_gib", {}) if job else {})
+                take_environment(request.token)
+            return code
     return 0
 
 
@@ -547,6 +1029,10 @@ def main(argv):
         print(HELP)
         return 0
     action = argv[0]
+    if argv == ["_timeline"]:
+        return monitor_scheduler()
+    if argv == ["timeline"] or argv == ["timeline", "--json"]:
+        return timeline_history("--json" in argv)
     if argv == ["_startup"]:
         # Pueue restores its group paused after an interrupted job. Our holds
         # live in the admission worker and remain effective across this restart.
@@ -558,6 +1044,13 @@ def main(argv):
                                       capture_output=True, check=True).returncode
             time.sleep(0.25)
         raise ValueError("could not start Pueue group: " + result.stderr.decode(errors="replace"))
+    if action == "history":
+        parser = argparse.ArgumentParser(prog="headroom history")
+        parser.add_argument("--json", action="store_true")
+        parser.add_argument("--quiet", action="store_true")
+        parser.add_argument("--details", action="store_true")
+        options = parser.parse_args(argv[1:])
+        return history(options.json, options.quiet, options.details)
     if action in ("status", "wait", "log", "cancel"):
         return manage(action, argv[1:])
     if argv == ["_watch"]:
@@ -569,10 +1062,10 @@ def main(argv):
             (CONTROL / "observed").unlink(missing_ok=True)
         return 0
     if action == "user":
-        return user_work.submit(CONTROL, argv[1:], lambda: publish("activity", uuid.uuid4().hex))
+        return user_work.submit(CONTROL, argv[1:], lambda: activity("reservation"))
     if argv == ["hold"]:
         (CONTROL / "hold").touch()
-        publish("activity", uuid.uuid4().hex)
+        activity("hold")
         return 0
     if argv == ["resume"]:
         (CONTROL / "hold").unlink(missing_ok=True)
@@ -592,6 +1085,7 @@ def main(argv):
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--memory", type=positive)
     parser.add_argument("--env", action="append", default=[])
+    parser.add_argument("--submitted", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     parser.add_argument("--client", help=argparse.SUPPRESS)
     args = parser.parse_args(opts[1:] if blocking else opts)
@@ -617,7 +1111,7 @@ def submit(args, cmd, client=None, environ=None):
     env["HEADROOM_TOKEN"] = token
     memory = args.memory or cfg["default_job_gib"]
     call = [*PUEUE, "add", "--print-task-id", "--escape", "--label", label, "--",
-            str(SCRIPT), "--worker", token, "--memory", str(memory)]
+            str(SCRIPT), "--worker", token, "--memory", str(memory), "--submitted", str(time.time())]
     if args.quiet:
         call.append("--quiet")
     if client:

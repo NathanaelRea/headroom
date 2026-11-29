@@ -17,7 +17,144 @@ hr = importlib.util.module_from_spec(spec)
 loader.exec_module(hr)
 
 
-class AdmissionTests(unittest.TestCase):
+class HistoryTestCase(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(hr, "HISTORY", Path(directory)))
+        self.enterContext(patch.object(hr, "CONFIG", Path(directory)))
+
+
+class AdmissionTests(HistoryTestCase):
+    def test_completed_command_persists_exit_and_usage(self):
+        with (tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)),
+              patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
+              patch.object(hr, "config", return_value={}), patch.object(hr, "memory_reason", return_value=""),
+              patch.dict(hr.os.environ)):
+            code = hr.main(["--worker", "example", "--memory", "1", "--submitted", str(time.time()),
+                            "--", "/usr/bin/python3", "-c", "import time; x=bytearray(8<<20); time.sleep(.1); exit(7)"])
+        record = json.loads((hr.HISTORY / "example.json").read_text())
+        self.assertEqual((code, record["exit_code"]), (7, 7))
+        self.assertGreaterEqual(record["run_seconds"], 0.1)
+        self.assertGreater(record["peak_rss_bytes"], 8 << 20)
+        self.assertEqual(record["peak_rss_bytes"], record["max_process_rss_bytes"])
+        self.assertGreater(record["job_cpu_seconds"], 0)
+        self.assertLessEqual(0, record["host_pct"])
+        self.assertLessEqual(record["host_pct"], 100)
+
+    def test_tree_memory_excludes_other_commands_and_counts_children(self):
+        def stat(path):
+            pid = int(path.parent.name)
+            parent, pages = {10: (1, 20), 11: (10, 30), 12: (11, 5), 13: (1, 100)}[pid]
+            return f"{pid} (unusual ) name) S {parent} ".encode() + b"0 " * 19 + str(pages).encode()
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "read_bytes", stat):
+            group = Path(directory)
+            (group / "cgroup.procs").write_text("10 11 12 13")
+            self.assertEqual(hr.tree_rss_bytes(group, 10), 55 * os.sysconf("SC_PAGE_SIZE"))
+
+    def test_timeline_includes_zero_execution_and_extra_slot_decision(self):
+        running = dict(task(1, "Running"), group="default", envs={"HEADROOM_TOKEN": "first"})
+        queued = dict(task(2, "Queued"), group="default", priority=0, envs={"HEADROOM_TOKEN": "next"},
+                      command="headroom --worker next --memory 2 -- cmd")
+        tasks = {"1": running, "2": queued}
+        group = {"parallel_tasks": 1, "status": "Running"}
+        jobs = {"first": entry(1)}
+        with (patch.object(hr, "CONTROL", hr.CONFIG), patch.object(hr, "ledger", return_value=jobs),
+              patch.object(hr, "admission_reason", return_value="")):
+            row = hr.scheduler_sample(tasks, group, "/cg", {})
+            self.assertEqual((row["occupied_slots"], row["executing"], row["queue_depth"]), (1, 0, 1))
+            self.assertTrue(row["would_admit"])
+            self.assertEqual(row["next_memory_gib"], 2)
+            jobs["first"].update(admitted=True, quiet=True)
+            self.assertFalse(hr.scheduler_sample(tasks, group, "/cg", {})["would_admit"])
+            jobs.clear()
+            self.assertIsNone(hr.scheduler_sample(tasks, group, "/cg", {})["would_admit"])
+            del tasks["1"]
+            self.assertTrue(hr.scheduler_sample(tasks, group, "/cg", {})["would_admit"])
+            queued["command"] = "headroom --worker next --memory 2 --quiet -- cmd"
+            self.assertEqual(hr.scheduler_sample(tasks, group, "/cg", {})["reason"], "waiting for quiet CPU window")
+
+    def test_admission_cancellation_records_each_wait_and_shortfall(self):
+        args = type("Args", (), {"worker": "w", "quiet": False, "memory": 4, "client": "gone"})()
+        reasons = ["", hr.WaitReason("17 GiB available", "host_memory", 1.75)]
+        with (patch.object(hr, "CONTROL", hr.CONFIG), patch.object(hr, "config", return_value={}),
+              patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
+              patch.object(hr, "hold_reason", side_effect=["manually held", "", ""]),
+              patch.object(hr, "admission_reason", side_effect=[reasons[1], reasons[1]]),
+              patch.object(hr, "client_alive", side_effect=[True, True, False]),
+              patch.object(hr.time, "sleep")):
+            self.assertEqual(hr.worker(args, ["cmd"]), hr.ABANDONED)
+        row = json.loads((hr.HISTORY / "w.json").read_text())
+        self.assertIsNone(row["started"])
+        self.assertEqual(set(row["wait_seconds_by_reason"]), {"manually held", "host_memory"})
+        self.assertEqual(row["max_memory_shortfall_gib"], {"host_memory": 1.75})
+
+    def test_removing_queued_job_retains_history(self):
+        queued = dict(task(7, "Queued"), envs={"HEADROOM_TOKEN": "token", "SECRET": "private"},
+                      command="headroom --worker token --memory 2 --quiet -- echo 'one argument'")
+        with (patch.object(hr, "snapshot", return_value={"7": queued}),
+              patch.object(hr, "CONTROL", hr.CONFIG), patch.object(hr.subprocess, "run") as run):
+            run.return_value.returncode = 0
+            self.assertEqual(hr.manage("cancel", ["7"]), 0)
+        row = json.loads((hr.HISTORY / "token.json").read_text())
+        self.assertEqual(row["command"], ["echo", "one argument"])
+        self.assertEqual(row["outcome"], "canceled_before_launch")
+        self.assertTrue(row["quiet"])
+        self.assertNotIn("private", str(row))
+
+    def test_quiet_diagnostics_preserve_multiple_causes(self):
+        with patch.object(hr, "CONTROL", hr.CONFIG):
+            epoch = hr.generation()
+            diag = {"initial_marks": hr.activity_marks()}
+            hr.activity("hold")
+            hr.activity("foreground")
+            with patch.object(hr, "usage_sample", side_effect=[(0, 0), (2, 4), (2.1, 4.2)]):
+                code = hr.timed_run(["/bin/true"], epoch, None, {"quiet_external_cpus": 1}, diagnostics=diag)
+        self.assertEqual(code, 75)
+        self.assertEqual(set(diag["disturbance_reasons"]), {"hold", "foreground", "outside_cpu"})
+        self.assertEqual(diag["average_outside_cpus"], 2)
+        self.assertGreater(diag["allowed_cpus_at_launch"], 0)
+
+    def test_host_usage_weights_intervals_by_duration(self):
+        with (patch.object(hr, "host_ticks", side_effect=[(0, 0), (100, 60), (400, 60)]),
+              patch.object(hr.time, "perf_counter", side_effect=[0, 1, 4])):
+            usage = hr.HostUsage()
+            usage.sample()
+            usage.sample()
+        self.assertEqual(usage.opening, 40)
+        self.assertEqual(100 * usage.busy / usage.total, 85)
+        self.assertEqual(100 * usage.low_seconds / usage.seconds, 25)
+
+    def test_backlog_counts_only_other_headroom_waiters(self):
+        with patch.object(hr, "CONTROL", hr.CONFIG):
+            (hr.CONFIG / "pueue.yml").write_text(json.dumps({"shared": {"pueue_directory": str(hr.CONFIG)}}))
+            backlog = hr.Backlog("self")
+            self.assertIsNone(backlog.counts())
+            tasks = {token: {"envs": {"HEADROOM_TOKEN": token}, "status": {status: {}}}
+                     for token, status in [("self", "Running"), ("a", "Queued"), ("b", "Running"),
+                                           ("c", "Done"), ("d", "Paused"), ("", "Queued")]}
+            (hr.CONFIG / "state.json").write_text(json.dumps({"tasks": tasks}))
+            jobs = hr.CONTROL / "jobs"
+            jobs.mkdir()
+            hr.user_work.atomic(jobs / "b.json", {"admitted": False})
+            self.assertEqual(backlog.counts(), (1, 1))
+            hr.user_work.atomic(jobs / "b.json", {"admitted": True})
+            self.assertEqual(backlog.counts(), (1, 0))
+
+    def test_backlog_is_attributed_to_the_same_low_cpu_interval(self):
+        from unittest.mock import Mock
+        backlog = Mock()
+        backlog.counts.side_effect = [(2, 1), (3, 0), (0, 0), None]
+        with (patch.object(hr, "host_ticks", side_effect=[(0, 0), (100, 80), (200, 80),
+                                                        (400, 250), (500, 330)]),
+              patch.object(hr.time, "perf_counter", side_effect=[0, 1, 2, 4, 5])):
+            usage = hr.HostUsage(backlog)
+            for _ in range(3):
+                usage.sample()
+            usage.sample(final=True)
+        self.assertEqual((usage.low_seconds, usage.low_known, usage.low_backlog), (4, 3, 1))
+        self.assertEqual((usage.low_queued, usage.low_waiting), (1, 1))
+
     def test_user_watch_expires_or_tracks_busy_pid_until_exit(self):
         w = hr.user_work
         with tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)):
@@ -44,7 +181,7 @@ class AdmissionTests(unittest.TestCase):
               patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
               patch.object(hr, "config", return_value={}),
               patch.object(hr, "memory_reason", return_value="") as memory,
-              patch.dict(hr.os.environ), patch.object(hr.os, "execvp") as launch):
+              patch.dict(hr.os.environ), patch.object(hr, "supervised", return_value=0) as launch):
             hr.main(["user", "--pid", str(hr.os.getpid())])
             self.assertEqual(hr.hold_reason(), "")
             args = type("Args", (), {"worker": "test", "quiet": False, "memory": 4, "client": None})()
@@ -53,7 +190,7 @@ class AdmissionTests(unittest.TestCase):
             self.assertGreater(extra, 0)
             memory.assert_called_once_with({}, 4, Path("/headroom.service"), extra_host_gib=extra,
                                            committed_gib=0)
-            launch.assert_called_once_with("build", ["build"])
+            self.assertEqual(launch.call_args.args[:2], (["build"], None))
             hr.main(["user", "off"])
             self.assertIsNone(hr.user_work.reserved(hr.CONTROL))
 
@@ -130,7 +267,7 @@ def entry(order, quiet=False, admitted=False, memory=4):
     return {"order": order, "quiet": quiet, "admitted": admitted, "memory": memory}
 
 
-class ConcurrencyTests(unittest.TestCase):
+class ConcurrencyTests(HistoryTestCase):
     def test_quiet_benchmarks_run_alone_and_drain_the_queue(self):
         reason = hr.order_reason
         build = {"b": entry(1, admitted=True)}
@@ -174,14 +311,14 @@ class ConcurrencyTests(unittest.TestCase):
               patch.object(hr, "config", return_value={}),
               patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
               patch.object(hr, "memory_reason", side_effect=memory),
-              patch.dict(hr.os.environ), patch.object(hr.os, "execvp")):
+              patch.dict(hr.os.environ), patch.object(hr, "supervised", return_value=0)):
             hr.worker(args("first"), ["build"])
             hr.worker(args("second"), ["build"])
             self.assertEqual(seen, [0, 4])
             self.assertTrue(all(e["admitted"] for e in hr.ledger().values()))
 
 
-class ClientTests(unittest.TestCase):
+class ClientTests(HistoryTestCase):
     def test_submission_forwards_only_selected_environment(self):
         environ = {"PATH": "/bin", "LC_ALL": "C", "MOJO_HOME": "/m", "SECRET_TOKEN": "x",
                    "STRUT_MOJO_BIN": "/s", "EXTRA": "1", "CLAUDE_CODE_SESSION_ID": "abc"}
@@ -229,7 +366,7 @@ class ClientTests(unittest.TestCase):
               patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
               patch.object(hr, "memory_reason", return_value=""),
               patch.dict(hr.os.environ, pueue, clear=True),
-              patch.object(hr.os, "execvp", side_effect=lambda *_: seen.update(hr.os.environ))):
+              patch.object(hr, "supervised", side_effect=lambda *_: seen.update(hr.os.environ) or 0)):
             hr.stash_environment("w", {"PATH": "/caller", "STRUT_THREADS": "1"})
             hr.worker(args, ["build"])
             self.assertEqual(seen, {"PATH": "/caller", "STRUT_THREADS": "1", "HEADROOM_TOKEN": "w",
