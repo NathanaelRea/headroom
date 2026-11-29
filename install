@@ -23,7 +23,7 @@ link "$repo/headroom" "$bin/hr"
 for unit in headroom.service headroom-timeline.service headroom-watch.service headroom-watch.path; do
     link "$repo/$unit" "$units/$unit"
 done
-if [[ ! -e "$conf/config.toml" ]]; then cp config.toml "$conf/config.toml"; fi
+if [[ ! -e "$conf/config.toml" ]]; then cp config.example.toml "$conf/config.toml"; fi
 if [[ ! -e "$conf/heavy.toml" ]]; then cp heavy.example.toml "$conf/heavy.toml"; fi
 if [[ ! -e "$conf/pueue.yml" ]]; then
 python3 - "$conf/pueue.yml" "$state" "${XDG_RUNTIME_DIR:?}/headroom" <<'PY'

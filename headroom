@@ -2,14 +2,17 @@
 """Headroom: submit heavy work and protect the interactive desktop."""
 import argparse
 from collections import deque
+from contextlib import redirect_stdout
 import fcntl
 import fnmatch
+import io
 import json
 import math
 import os
 import resource
 from pathlib import Path
 import shlex
+import shutil
 import sqlite3
 import signal
 import subprocess
@@ -35,7 +38,7 @@ HELP = """headroom run [--quiet] [--memory GiB] [--env NAME] -- COMMAND [ARGS...
                                    Queue, stream output, and exit with the job's code.
 headroom [--quiet] [--memory GiB] [--env NAME] -- COMMAND [ARGS...]
                                    Queue and print the job ID.
-headroom status [--all | ID] | log ID | wait [--timeout SECONDS] ID | cancel ID
+headroom status [--live] [--all | ID] | log ID | wait [--timeout SECONDS] ID | cancel ID
 headroom history [--quiet] [--details | --json]  Show recorded commands and wait reasons.
 headroom foreground -- COMMAND [ARGS...] | hold | resume
 headroom timeline [--json]         Review shared scheduler samples and extra-slot opportunities.
@@ -85,17 +88,25 @@ def heavy_rules():
         if (not isinstance(rule.get("match"), list) or not rule["match"]
                 or not all(isinstance(x, str) for x in rule["match"])):
             raise ValueError("each [[command]] in heavy.toml needs match = [\"program\", ...]")
+        when_env = rule.get("when_env", {})
+        if not isinstance(when_env, dict) or not all(isinstance(value, str) for value in when_env.values()):
+            raise ValueError("when_env in heavy.toml must map variable names to strings")
+        if "pin_cpu" in rule and (type(rule["pin_cpu"]) is not int or rule["pin_cpu"] < 0):
+            raise ValueError("pin_cpu in heavy.toml must be a nonnegative logical CPU number")
     return rules
 
 
-def classify(argv, rules):
-    """First rule whose match list is an ordered subsequence of argv. Elements are
-    shell-style globs; the first one is anchored to the program's basename."""
+def classify(argv, rules, environ=None):
+    """First rule matching the ordered argv globs and exact environment values."""
     if not argv:
         return None
+    if environ is None:
+        environ = os.environ
     for rule in rules:
         first, *rest = rule["match"]
         if not fnmatch.fnmatchcase(os.path.basename(argv[0]), first):
+            continue
+        if any(environ.get(name) != value for name, value in rule.get("when_env", {}).items()):
             continue
         words = iter(argv[1:])
         if all(any(fnmatch.fnmatchcase(word, want) for word in words) for want in rest):
@@ -120,7 +131,10 @@ def shim(name, args):
         os.execv(real, [real, *args])
     options = argparse.Namespace(quiet=bool(rule.get("quiet")), memory=rule.get("memory") and positive(rule["memory"]),
                                  env=[])
-    return run_blocking(options, [real, *args], environ=dict(os.environ))
+    command = [real, *args]
+    if "pin_cpu" in rule:
+        command = ["taskset", "-c", str(rule["pin_cpu"]), *command]
+    return run_blocking(options, command, environ=dict(os.environ))
 
 
 def sync_shims():
@@ -470,6 +484,20 @@ def save_usage(record):
         print(f"headroom: could not save usage history: {exc}", file=sys.stderr)
 
 
+def styled(text, code):
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb":
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def brief_command(command, prefix_width):
+    if sys.stdout.isatty():
+        width = max(16, shutil.get_terminal_size().columns - prefix_width)
+        if len(command) > width:
+            return command[:width - 1] + "…"
+    return command
+
+
 def history(as_json, quiet_only=False, details=False):
     records = sorted((user_work.read(path) for path in HISTORY.glob("*.json")),
                      key=lambda row: row.get("started") or row["canceled_at"])
@@ -478,19 +506,40 @@ def history(as_json, quiet_only=False, details=False):
     if as_json:
         print(json.dumps(records))
         return 0
-    print("STARTED              WAIT(s)  RUN(s)  OPEN%  HOST%  UNDER50%  BACKLOG/LOW%  JOB CPUs   JOB%  PEAK MiB  REQ GiB  MODE   EXIT  COMMAND")
+    if not records:
+        print("No matching job history.")
+        return 0
+    narrow = sys.stdout.isatty() and shutil.get_terminal_size().columns < 110
+    header = "STARTED              RESULT      WAIT(s)   RUN(s)   CPUs  PEAK GiB  REQ GiB  MODE"
+    print(styled(header if narrow else header + "   COMMAND", "1"))
     for row in records:
         def fmt(key, width):
             value = row.get(key)
             return f"{value:{width}.1f}" if value is not None else "-".rjust(width)
         start = datetime.fromtimestamp(row.get("started") or row["canceled_at"]).isoformat(timespec="seconds")
         peak = row.get("peak_rss_bytes")
-        peak_mib = f"{peak / 2**20:9.1f}" if peak is not None else "        -"
-        print(start, fmt("wait_seconds", 8), fmt("run_seconds", 7), fmt("opening_host_pct", 6),
-              fmt("host_pct", 6), fmt("time_under_50_pct", 9), fmt("backlog_pct_of_low", 13), fmt("job_cpus", 9),
-              fmt("job_host_cpu_pct", 6), peak_mib, fmt("memory_gib", 8), "quiet" if row["quiet"] else "batch",
-              (f"{row['exit_code']:5}" if row.get("started") else "CANCEL"), shlex.join(row["command"]))
+        peak_gib = f"{peak / GIB:8.2f}" if peak is not None else "       -"
+        code = row["exit_code"]
+        if row.get("started") is None:
+            result, color = "Canceled", "33"
+        elif code == 0:
+            result, color = "OK", "32"
+        else:
+            result, color = f"Exit {code}", "31"
+        mode = "quiet" if row["quiet"] else "batch"
+        prefix = (f"{start}  {result:<9} {fmt('wait_seconds', 7)}  {fmt('run_seconds', 7)}  "
+                  f"{fmt('job_cpus', 5)}  {peak_gib}  {fmt('memory_gib', 7)}  {mode:<5}  ")
+        command = shlex.join(row["command"])
+        summary = prefix.replace(result, styled(result, color), 1)
+        if narrow:
+            print(summary.rstrip())
+            print("  " + (command if details else brief_command(command, 2)))
+        else:
+            print(summary + (command if details else brief_command(command, len(prefix))))
         if details:
+            print("  CPU   OPEN% {}   HOST% {}   UNDER50% {}   BACKLOG/LOW% {}   JOB% {}".format(
+                *(fmt(key, 1) for key in ("opening_host_pct", "host_pct", "time_under_50_pct",
+                                         "backlog_pct_of_low", "job_host_cpu_pct"))))
             if row.get("wait_seconds_by_reason"):
                 print("  Waits:", ", ".join(f"{key} {seconds:.1f}s"
                                              for key, seconds in row["wait_seconds_by_reason"].items()))
@@ -715,7 +764,8 @@ def monitor_scheduler():
 
 
 def timeline_history(as_json):
-    seconds = observed = 0.0
+    seconds = observed = unknown = 0.0
+    blocked = {}
     if as_json:
         print("[", end="")
     db = timeline_db()
@@ -728,15 +778,32 @@ def timeline_history(as_json):
                     print(("," if i else "") + json.dumps(dict(started=started, seconds=duration,
                                                                host_pct=cpu, **row)), end="")
                 if cpu is not None and cpu < 50 and row["occupied_slots"] >= row["slot_limit"] and row["queue_depth"]:
-                    if row["would_admit"] is not None:
-                        observed += duration
-                        if row["would_admit"]:
-                            seconds += duration
+                    if row["would_admit"] is None:
+                        unknown += duration
+                        continue
+                    observed += duration
+                    if row["would_admit"]:
+                        seconds += duration
+                    else:
+                        reason = row.get("reason") or "unspecified"
+                        if "GiB available;" in reason:
+                            reason = "host memory"
+                        elif " GiB under " in reason:
+                            reason = reason.split(" GiB under ", 1)[1]
+                        elif reason.startswith("host memory pressure"):
+                            reason = "host memory pressure"
+                        blocked[reason] = blocked.get(reason, 0) + duration
     if as_json:
         print("]")
     else:
-        print(f"Low CPU with full slots and queued work: {observed:.1f}s with known eligibility")
-        print(f"Next command passed admission checks for an extra slot: {seconds:.1f}s")
+        print(styled("CPU below 50% with all slots occupied and work queued", "1"))
+        print(f"  Time observed       {observed + unknown:9.1f}s")
+        share = f"  ({seconds / observed:.1%} of known time)" if observed else ""
+        print(styled(f"  Extra job eligible  {seconds:9.1f}s{share}", "32"))
+        for reason, duration in sorted(blocked.items(), key=lambda item: -item[1]):
+            print(f"  Blocked             {duration:9.1f}s  {reason}")
+        if unknown:
+            print(f"  Eligibility unknown {unknown:9.1f}s")
     return 0
 
 
@@ -806,6 +873,11 @@ def worker(args, cmd):
                 raise AdmissionCanceled
             waiting = HostUsage()
             time.sleep(1)
+            try:
+                cfg["desktop_reserve_gib"] = config()["desktop_reserve_gib"]
+            except (OSError, ValueError, TypeError, KeyError):
+                # An editor may briefly leave the file incomplete. Keep the last valid reserve.
+                pass
     except AdmissionCanceled:
         if last_reason:
             key = getattr(last_reason, "category", str(last_reason))
@@ -909,12 +981,16 @@ def result_code(task):
     return 1
 
 
-def status(tasks):
+def status(tasks, single=False):
     now = datetime.now().astimezone()
     jobs = ledger()
     admitted = [e for e in jobs.values() if e["admitted"]]
-    print("Admission:", hold_reason() or "open (resource checks at dispatch)",
-          f"| {len(admitted)} running, {sum(e['memory'] for e in admitted):g} GiB committed")
+    if not single:
+        waiting = sum(task_state(t) == "Running" and
+                      jobs.get(t["envs"].get("HEADROOM_TOKEN"), {}).get("admitted") is False for t in tasks)
+        queued = sum(task_state(t) == "Queued" for t in tasks)
+        print(styled(f"{len(admitted)} executing   {waiting} waiting for admission   {queued} queued", "1"))
+    print(f"Admission: {hold_reason() or 'open'}   |   {sum(e['memory'] for e in admitted):g} GiB committed")
     reservation = user_work.reserved(CONTROL)
     if reservation is not None:
         names = ", ".join(reservation.get("names", [])) or "awaiting process sample"
@@ -923,6 +999,10 @@ def status(tasks):
             print(f"User reservation: provisional {cpus:g} CPUs, {reservation['extra_ram']/GIB:.1f} GiB RAM | {names}")
         else:
             print(f"User process: {names} | {reservation['cpu']:.1f} CPUs, {reservation['rss']/GIB:.2f} GiB RSS")
+    task_ids = {t["envs"].get("HEADROOM_TOKEN"): t["id"] for t in tasks}
+    quiet_jobs = sorted((e["order"], task_ids[token]) for token, e in jobs.items()
+                        if e["quiet"] and token in task_ids)
+    rows = []
     for task in tasks:
         state = task_state(task)
         detail = task["status"][state] if isinstance(task["status"], dict) else {}
@@ -935,6 +1015,8 @@ def status(tasks):
         job = jobs.get(env.get("HEADROOM_TOKEN")) if state == "Running" else None
         if job:
             note = job["reason"]
+            if note == "waiting for an earlier quiet benchmark" and quiet_jobs and quiet_jobs[0][0] < job["order"]:
+                note += f" #{quiet_jobs[0][1]}"
             started = datetime.fromtimestamp(job["changed"]).astimezone() if job["admitted"] else now
             wait = started - created
         if state == "Done":
@@ -943,8 +1025,32 @@ def status(tasks):
         if start:
             elapsed = (datetime.fromisoformat(end) if end else now) - datetime.fromisoformat(start)
             duration = f" slot={int(elapsed.total_seconds())}s"
-        print(f'{task["id"]} {state} wait={int(wait.total_seconds())}s{duration} '
-              f'{task["label"] or ""} [{task["path"]}] {note}')
+        req = task_request(task)
+        label = task.get("label") or task.get("command", "")
+        command = shlex.join(req.command) if req else label
+        badge = state
+        if state == "Running":
+            badge = ("Executing" if job["admitted"] else "Waiting") if job else "Starting"
+        if state == "Done":
+            badge = "Done" if result_code(task) == 0 else "Failed"
+        if badge == "Executing":
+            note = ""
+        order = {"Executing": 0, "Waiting": 1, "Starting": 2, "Queued": 3, "Done": 5, "Failed": 5}
+        color = {"Executing": "32", "Waiting": "33", "Queued": "36", "Failed": "31"}.get(badge, "39")
+        budget = f"{req.memory:g} GiB" if req else ""
+        mode = "quiet" if req and req.quiet else ""
+        wait_text = f"{int(wait.total_seconds())}s"
+        prefix = f"#{task['id']:<5} {badge:<10} {budget:>7}  {wait_text:>6}  {mode:<5}  "
+        line = prefix.replace(badge, styled(badge, color), 1) + (command if single else brief_command(command, len(prefix)))
+        if note and (state != "Done" or badge == "Failed"):
+            line += "\n       " + styled(note, color)
+        if single:
+            line += f"\n       wait={int(wait.total_seconds())}s{duration}  {task['path']}\n       {label}"
+        rows.append((order.get(badge, 4), int(task["id"]), line))
+    if rows:
+        print(styled("ID     STATE          REQUEST    WAIT  MODE   COMMAND", "1"))
+    for _, _, line in sorted(rows):
+        print(line)
 
 
 def recent(tasks):
@@ -955,8 +1061,13 @@ def recent(tasks):
     return [t for t in tasks if task_state(t) != "Done" or id(t) in keep], max(0, len(done) - RECENT_DONE)
 
 
-def manage(action, ids):
-    if action == "status" and ids in ([], ["--all"]):
+def show_status(ids):
+    if len(ids) == 1 and ids[0].isdecimal():
+        task = snapshot().get(ids[0])
+        if not task:
+            raise ValueError(f"unknown job {ids[0]}")
+        status([task], single=True)
+    elif ids in ([], ["--all"]):
         tasks = list(snapshot().values())
         hidden = 0
         if not ids:
@@ -964,7 +1075,49 @@ def manage(action, ids):
         status(tasks)
         if hidden:
             print(f"({hidden} older finished jobs hidden; headroom status --all)")
+    else:
+        raise ValueError("usage: headroom status [--live] [--all | ID]")
+    return 0
+
+
+class TerminalFrame(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def live_status(ids):
+    terminal = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    try:
+        if terminal:
+            print("\033[?1049h\033[?25l\033[?7l", end="", flush=True)
+        while True:
+            started = time.monotonic()
+            if terminal:
+                with TerminalFrame() as frame:
+                    with redirect_stdout(frame):
+                        show_status(ids)
+                    height = shutil.get_terminal_size().lines
+                    lines = frame.getvalue().splitlines()[:max(0, height - 1)]
+                lines.insert(0, f"Live queue   {datetime.now():%H:%M:%S}   Ctrl-C to exit")
+                print("\033[H" + "\n".join(line + "\033[K" for line in lines) + "\033[J", end="", flush=True)
+            else:
+                show_status(ids)
+                print(flush=True)
+            time.sleep(max(0, 1 - (time.monotonic() - started)))
+    except KeyboardInterrupt:
         return 0
+    finally:
+        if terminal:
+            print("\033[?7h\033[?25h\033[?1049l", end="", flush=True)
+
+
+def manage(action, ids):
+    if action == "status":
+        if "--live" in ids:
+            ids = ids.copy()
+            ids.remove("--live")
+            return live_status(ids)
+        return show_status(ids)
     timeout = None
     if action == "wait" and "--timeout" in ids:
         at = ids.index("--timeout")
@@ -978,9 +1131,7 @@ def manage(action, ids):
     task = snapshot().get(key)
     if not task:
         raise ValueError(f"unknown job {key}")
-    if action == "status":
-        status([task])
-    elif action == "log":
+    if action == "log":
         return subprocess.run([*PUEUE, "log", "--full", key]).returncode
     elif action == "wait":
         try:
@@ -1036,7 +1187,8 @@ def main(argv):
     if argv == ["_startup"]:
         # Pueue restores its group paused after an interrupted job. Our holds
         # live in the admission worker and remain effective across this restart.
-        slots = str(int(config().get("max_parallel", 1)))
+        limit = config().get("max_parallel")
+        slots = str(int(limit) if limit is not None else len(os.sched_getaffinity(0)))
         for attempt in range(40):
             result = subprocess.run([*PUEUE, "start", "--group", "default"], capture_output=True)
             if result.returncode == 0:

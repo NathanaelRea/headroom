@@ -1,8 +1,10 @@
-# All sizes use GiB. Leave room for interactive programs and tmpfs.
-desktop_reserve_gib = 6
+# GiB to keep available for desktop apps and other work outside Headroom.
+desktop_reserve_gib = 2
+# Fallback for commands without a measured memory estimate in heavy.toml.
 default_job_gib = 4
-# Jobs that may run at once. Memory admission still applies to each one, and --quiet jobs run alone.
-max_parallel = 4
+# Defaults to one job slot per logical CPU available to the service.
+# Uncomment to set a fixed slot limit.
+# max_parallel = 8
 # Delay new work if tasks spend this percentage of time stalled on memory.
 memory_some_avg10_limit = 5
 # A --quiet job starts once a whole quiet_seconds window averages at most quiet_idle_cpus of
@@ -18,5 +20,4 @@ quiet_external_cpus = 1.5
 # or a prefix ending in *). Those jobs always get HOME, PATH, LANG, LC_*, virtualenv and similar
 # basics. Add more per submission with --env. Commands queued by a shim get the caller's whole
 # environment and ignore this list.
-forward_env = ["MOJO_*", "MODULAR_*", "UV_*", "STRUT_*", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
-               "MKL_NUM_THREADS"]
+forward_env = []

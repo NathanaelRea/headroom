@@ -89,6 +89,25 @@ class AdmissionTests(HistoryTestCase):
         self.assertEqual(set(row["wait_seconds_by_reason"]), {"manually held", "host_memory"})
         self.assertEqual(row["max_memory_shortfall_gib"], {"host_memory": 1.75})
 
+    def test_waiting_worker_refreshes_desktop_reserve(self):
+        path = hr.CONFIG / "config.toml"
+        path.write_text("desktop_reserve_gib = 6")
+        edits = iter(["desktop_reserve_gib =", "desktop_reserve_gib = 4"])
+        seen = []
+
+        def check(cfg, *args):
+            seen.append(cfg["desktop_reserve_gib"])
+            return "waiting for memory" if seen[-1] > 4 else ""
+
+        args = type("Args", (), {"worker": "w", "quiet": False, "memory": 4, "client": None})()
+        with (patch.object(hr, "CONTROL", hr.CONFIG), patch.dict(hr.os.environ),
+              patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
+              patch.object(hr, "admission_reason", side_effect=check),
+              patch.object(hr, "supervised", return_value=0),
+              patch.object(hr.time, "sleep", side_effect=lambda _: path.write_text(next(edits)))):
+            self.assertEqual(hr.worker(args, ["/usr/bin/true"]), 0)
+        self.assertEqual(seen, [6, 6, 4])
+
     def test_removing_queued_job_retains_history(self):
         queued = dict(task(7, "Queued"), envs={"HEADROOM_TOKEN": "token", "SECRET": "private"},
                       command="headroom --worker token --memory 2 --quiet -- echo 'one argument'")
@@ -321,8 +340,8 @@ class ConcurrencyTests(HistoryTestCase):
 class ClientTests(HistoryTestCase):
     def test_submission_forwards_only_selected_environment(self):
         environ = {"PATH": "/bin", "LC_ALL": "C", "MOJO_HOME": "/m", "SECRET_TOKEN": "x",
-                   "STRUT_MOJO_BIN": "/s", "EXTRA": "1", "CLAUDE_CODE_SESSION_ID": "abc"}
-        cfg = {"default_job_gib": 4, "forward_env": ["MOJO_*", "STRUT_MOJO_BIN"]}
+                   "PROJECT_BINARY": "/s", "EXTRA": "1", "CLAUDE_CODE_SESSION_ID": "abc"}
+        cfg = {"default_job_gib": 4, "forward_env": ["MOJO_*", "PROJECT_BINARY"]}
         with (patch.dict(hr.os.environ, environ, clear=True),
               patch.object(hr, "config", return_value=cfg),
               patch.object(hr.subprocess, "run") as run):
@@ -336,10 +355,10 @@ class ClientTests(HistoryTestCase):
         self.assertEqual(argv[argv.index("--memory") + 1], "4")
         self.assertEqual(env.pop("HEADROOM_TOKEN"), argv[argv.index("--worker") + 1])
         self.assertEqual(env, {"PATH": "/bin", "LC_ALL": "C", "MOJO_HOME": "/m",
-                               "STRUT_MOJO_BIN": "/s", "EXTRA": "1"})
+                               "PROJECT_BINARY": "/s", "EXTRA": "1"})
 
     def test_shim_submission_stashes_the_callers_whole_environment(self):
-        caller = {"PATH": "/bin", "STRUT_THREADS": "1", "SECRET_TOKEN": "x", "CLAUDECODE": "1"}
+        caller = {"PATH": "/bin", "PROJECT_THREADS": "1", "SECRET_TOKEN": "x", "CLAUDECODE": "1"}
         args = type("Args", (), {"quiet": False, "memory": None, "env": []})()
         with (tempfile.TemporaryDirectory() as directory, patch.object(hr, "CONTROL", Path(directory)),
               patch.dict(hr.os.environ, caller, clear=True),
@@ -367,9 +386,9 @@ class ClientTests(HistoryTestCase):
               patch.object(hr, "memory_reason", return_value=""),
               patch.dict(hr.os.environ, pueue, clear=True),
               patch.object(hr, "supervised", side_effect=lambda *_: seen.update(hr.os.environ) or 0)):
-            hr.stash_environment("w", {"PATH": "/caller", "STRUT_THREADS": "1"})
+            hr.stash_environment("w", {"PATH": "/caller", "PROJECT_THREADS": "1"})
             hr.worker(args, ["build"])
-            self.assertEqual(seen, {"PATH": "/caller", "STRUT_THREADS": "1", "HEADROOM_TOKEN": "w",
+            self.assertEqual(seen, {"PATH": "/caller", "PROJECT_THREADS": "1", "HEADROOM_TOKEN": "w",
                                     "HEADROOM_ACTIVE": "1"})
             # An explicit submission has no stash and keeps the environment Pueue gave it.
             seen.clear()
@@ -471,6 +490,26 @@ class TransparentTests(unittest.TestCase):
             self.assertEqual((options.memory, options.quiet, cmd), (6, False, ["/usr/bin/uv", "run", "run_tests.py"]))
             # A queued command must see the environment a direct run would.
             self.assertEqual(queued.call_args.kwargs["environ"], dict(hr.os.environ))
+
+    def test_shim_pins_explicit_single_thread_benchmark_and_keeps_quiet_fallback(self):
+        rules = [
+            {"match": ["uv", "run", "*run_benchmarks.py"], "when_env": {"OMP_NUM_THREADS": "1"}, "pin_cpu": 3},
+            {"match": ["uv", "run", "*run_benchmarks.py"], "quiet": True},
+        ]
+        args = ["run", "scripts/run_benchmarks.py"]
+        with (patch.object(hr, "heavy_rules", return_value=rules),
+              patch.object(hr, "real_program", return_value="/usr/bin/uv"),
+              patch.object(hr, "run_blocking", return_value=0) as queued):
+            for threads in ("1", "8", None):
+                with self.subTest(threads=threads), patch.dict(hr.os.environ, clear=True):
+                    if threads is not None:
+                        hr.os.environ["OMP_NUM_THREADS"] = threads
+                    self.assertEqual(hr.shim("uv", args), 0)
+                    options, command = queued.call_args.args
+                    prefix = ["taskset", "-c", "3"] if threads == "1" else []
+                    self.assertEqual(command, [*prefix, "/usr/bin/uv", *args])
+                    self.assertEqual(options.quiet, threads != "1")
+                    self.assertEqual(queued.call_args.kwargs["environ"].get("OMP_NUM_THREADS"), threads)
 
     def test_shell_shim_passes_through_outside_agents_and_inside_jobs(self):
         with tempfile.TemporaryDirectory() as directory:
