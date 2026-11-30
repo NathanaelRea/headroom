@@ -1,0 +1,1209 @@
+//! Queue and history display.
+use crate::{
+    control,
+    db::{self, Fallible},
+    host,
+    paths::Paths,
+    user_work,
+};
+use serde_json::Value;
+use std::{
+    io::{self, IsTerminal, Write},
+    path::Path,
+};
+
+pub(crate) const GIB: f64 = 1_073_741_824.0;
+pub const LIVE_ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l";
+pub const LIVE_EXIT: &str = "\x1b[?7h\x1b[?25h\x1b[?1049l";
+pub const LIVE_REFRESH: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Clone, Copy, Default)]
+pub struct Display {
+    /// None means output is redirected.
+    pub width: Option<usize>,
+    pub color: bool,
+}
+
+impl Display {
+    pub fn stdout() -> Self {
+        let tty = io::stdout().is_terminal();
+        Self {
+            width: tty.then(|| {
+                let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+                // TIOCGWINSZ initializes size on a terminal.
+                unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+                std::env::var("COLUMNS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(if size.ws_col == 0 {
+                        80
+                    } else {
+                        size.ws_col.into()
+                    })
+            }),
+            color: tty
+                && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+                && std::env::var_os("TERM").as_deref() != Some("dumb".as_ref()),
+        }
+    }
+}
+
+pub(crate) fn styled(text: &str, code: &str, color: bool) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.into()
+    }
+}
+
+fn bar(used: f64, total: f64, width: usize, color: &str, remainder: &str, ansi: bool) -> String {
+    let filled = if total > 0.0 {
+        (width as f64 * (used / total).clamp(0.0, 1.0)).round_ties_even() as usize
+    } else {
+        0
+    };
+    let segment = |count: usize, mark: &str, code| {
+        if count == 0 {
+            String::new()
+        } else {
+            styled(&mark.repeat(count), code, ansi)
+        }
+    };
+    format!(
+        "[{}{}]",
+        segment(filled, "#", color),
+        segment(width - filled, ".", remainder)
+    )
+}
+
+fn general(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    let scientific = format!("{value:.5e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap();
+    let exponent: i32 = exponent.parse().unwrap();
+    if !(-4..6).contains(&exponent) {
+        return format!(
+            "{}e{exponent:+03}",
+            mantissa.trim_end_matches('0').trim_end_matches('.')
+        );
+    }
+    let fixed = format!("{value:.*}", (5 - exponent) as usize);
+    if fixed.contains('.') {
+        fixed.trim_end_matches('0').trim_end_matches('.').into()
+    } else {
+        fixed
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum State {
+    Executing,
+    Waiting,
+    Starting,
+    Queued,
+    Finished,
+    Interrupted,
+    Canceled,
+}
+
+pub struct StatusRow {
+    pub id: i64,
+    pub state: State,
+    pub exit_code: Option<i32>,
+    pub oom: bool,
+    pub memory_gib: f64,
+    pub used_bytes: Option<u64>,
+    pub quiet: bool,
+    pub pin_cpu: Option<u32>,
+    pub reason: String,
+    pub argv: Vec<String>,
+    pub label: String,
+    pub cwd: String,
+    pub blocking: bool,
+    pub submitted: f64,
+    pub started: Option<f64>,
+    pub finished: Option<f64>,
+}
+
+#[derive(Default)]
+pub struct StatusSnapshot {
+    pub rows: Vec<StatusRow>,
+    pub now: f64,
+    pub host_memory: Option<(u64, u64)>,
+    pub batch_used_bytes: Option<u64>,
+    pub admission_reason: String,
+    pub reservation: Option<user_work::Observation>,
+    pub affinity_cpus: usize,
+}
+
+fn shell_join(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || !arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
+            {
+                format!("'{}'", arg.replace('\'', "'\"'\"'"))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clip(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.into();
+    }
+    text.chars()
+        .take(width.saturating_sub(1))
+        .chain(['…'])
+        .collect()
+}
+
+pub fn render_status(
+    out: &mut impl Write,
+    snapshot: &StatusSnapshot,
+    id: Option<i64>,
+    all: bool,
+    display: Display,
+) -> Fallible<()> {
+    let StatusSnapshot {
+        rows,
+        now,
+        host_memory,
+        batch_used_bytes,
+        admission_reason,
+        reservation,
+        affinity_cpus,
+    } = snapshot;
+    let visible = |row: &&StatusRow| row.state != State::Canceled || row.started.is_some();
+    let mut selected: Vec<_> = rows
+        .iter()
+        .filter(visible)
+        .filter(|row| id.is_none_or(|id| id == row.id))
+        .collect();
+    if let Some(id) = id {
+        if selected.is_empty() {
+            return Err(format!("unknown job {id}").into());
+        }
+    } else {
+        let count = |state| rows.iter().filter(|row| row.state == state).count();
+        writeln!(
+            out,
+            "{}",
+            styled(
+                &format!(
+                    "{} executing   {} waiting for admission   {} queued",
+                    count(State::Executing),
+                    count(State::Waiting),
+                    count(State::Queued)
+                ),
+                "1",
+                display.color
+            )
+        )?;
+    }
+    if let Some((total, available)) = host_memory {
+        let used = total.saturating_sub(*available) as f64;
+        writeln!(
+            out,
+            "RAM {}  {:.1} used / {:.1} available GiB",
+            bar(used, *total as f64, 20, "34", "32", display.color),
+            used / GIB,
+            *available as f64 / GIB
+        )?;
+    }
+    let committed: f64 = rows
+        .iter()
+        .filter(|row| matches!(row.state, State::Executing | State::Starting))
+        .map(|row| row.memory_gib)
+        .sum();
+    let admission = if admission_reason.is_empty() {
+        "open"
+    } else {
+        admission_reason
+    };
+    if let Some(used) = batch_used_bytes {
+        let used = *used as f64;
+        writeln!(
+            out,
+            "Jobs {}  {:.1} allocated / {} committed GiB",
+            bar(
+                used,
+                committed * GIB,
+                20,
+                if used > committed * GIB { "33" } else { "36" },
+                "90",
+                display.color
+            ),
+            used / GIB,
+            general(committed)
+        )?;
+        writeln!(out, "Admission: {admission}")?;
+    } else {
+        writeln!(
+            out,
+            "Admission: {admission}   |   {} GiB committed",
+            general(committed)
+        )?;
+    }
+    if let Some(reservation) = reservation {
+        let names = if reservation.names.is_empty() {
+            "awaiting process sample".into()
+        } else {
+            reservation.names.join(", ")
+        };
+        if reservation.provisional {
+            writeln!(
+                out,
+                "User reservation: provisional {} CPUs, {:.1} GiB RAM | {names}",
+                general(*affinity_cpus as f64 / 2.0),
+                reservation.extra_ram as f64 / GIB
+            )?;
+        } else {
+            writeln!(
+                out,
+                "User process: {names} | {:.1} CPUs, {:.2} GiB RSS",
+                reservation.cpu,
+                reservation.rss as f64 / GIB
+            )?;
+        }
+    }
+    let rank = |state: State| state.min(State::Finished);
+    selected.sort_by_key(|row| (rank(row.state), row.id));
+    let hidden = if id.is_none() && !all {
+        let finished = selected
+            .iter()
+            .filter(|row| row.state >= State::Finished)
+            .count();
+        let hidden = finished.saturating_sub(5);
+        let active = selected.len() - finished;
+        selected.drain(active..active + hidden);
+        hidden
+    } else {
+        0
+    };
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let earlier_quiet = rows
+        .iter()
+        .filter(|row| row.quiet && row.state < State::Finished)
+        .min_by_key(|row| row.id);
+    let cells: Vec<_> = selected
+        .iter()
+        .map(|row| {
+            let (badge, color) = match row.state {
+                State::Executing => ("Executing".into(), "32"),
+                State::Waiting => ("Waiting".into(), "33"),
+                State::Starting => ("Starting".into(), "39"),
+                State::Queued => ("Queued".into(), "36"),
+                State::Interrupted => ("Interrupted".into(), "31"),
+                State::Canceled => ("Canceled".into(), "39"),
+                State::Finished if row.oom => ("Failed (oom)".into(), "31"),
+                State::Finished if row.exit_code.unwrap_or(0) != 0 => {
+                    (format!("Failed ({})", row.exit_code.unwrap()), "31")
+                }
+                State::Finished => ("Done".into(), "39"),
+            };
+            let request = general(row.memory_gib);
+            let (memory, meter) = match row.used_bytes.filter(|_| row.state == State::Executing) {
+                Some(used) => (
+                    format!("{:.1}/{request}", used as f64 / GIB),
+                    bar(
+                        used as f64,
+                        row.memory_gib * GIB,
+                        6,
+                        if used as f64 > row.memory_gib * GIB {
+                            "33"
+                        } else {
+                            "36"
+                        },
+                        "90",
+                        display.color,
+                    ),
+                ),
+                None => (request, String::new()),
+            };
+            let wait = format!(
+                "{}s",
+                (row.started.or(row.finished).unwrap_or(*now) - row.submitted) as i64
+            );
+            (badge, color, memory, meter, wait)
+        })
+        .collect();
+    let bar_width = if cells.iter().any(|cell| !cell.3.is_empty()) {
+        8
+    } else {
+        0
+    };
+    let memory_header = if bar_width == 0 {
+        "REQ GiB"
+    } else {
+        "RSS/REQ GiB"
+    };
+    let iw = selected
+        .iter()
+        .map(|row| row.id.to_string().len() + 1)
+        .max()
+        .unwrap()
+        .max(6);
+    let sw = cells.iter().map(|cell| cell.0.len()).max().unwrap().max(9);
+    let mw = cells
+        .iter()
+        .map(|cell| cell.2.len())
+        .max()
+        .unwrap()
+        .max(memory_header.len());
+    let ww = cells.iter().map(|cell| cell.4.len()).max().unwrap().max(6);
+    let header = format!(
+        "{:<iw$} {:<sw$} {memory_header:>mw$}{}  {:>ww$}  MODE   COMMAND / DETAILS",
+        "ID",
+        "STATE",
+        " ".repeat(bar_width),
+        "WAIT"
+    );
+    writeln!(out, "{}", styled(&header, "1", display.color))?;
+    for (row, (badge, color, memory, meter, wait)) in selected.into_iter().zip(cells) {
+        let task_id = format!("#{}", row.id);
+        let mode = if row.quiet { "quiet" } else { "" };
+        let suffix = format!("  {wait:>ww$}  {mode:<5}  ");
+        let padding = " ".repeat(sw - badge.len());
+        let meter = if meter.is_empty() {
+            " ".repeat(bar_width)
+        } else {
+            meter
+        };
+        let prefix = format!(
+            "{task_id:<iw$} {}{padding} {memory:>mw$}{meter}{suffix}",
+            styled(&badge, color, display.color)
+        );
+        let mut command = if row.argv.is_empty() {
+            row.label.clone()
+        } else {
+            shell_join(&row.argv)
+        };
+        let mut note = match row.state {
+            State::Executing => row
+                .pin_cpu
+                .map(|cpu| format!("pinned to CPU {cpu}"))
+                .unwrap_or_default(),
+            State::Waiting => row.reason.clone(),
+            _ => String::new(),
+        };
+        if note == "waiting for an earlier quiet benchmark"
+            && let Some(earlier) = earlier_quiet.filter(|earlier| earlier.id < row.id)
+        {
+            note.push_str(&format!(" #{}", earlier.id));
+        }
+        if id.is_some() {
+            writeln!(out, "{prefix}{command}")?;
+            if !note.is_empty() {
+                writeln!(out, "       {}", styled(&note, color, display.color))?;
+            }
+            let duration = row
+                .started
+                .map(|start| format!(" slot={}s", (row.finished.unwrap_or(*now) - start) as i64))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "       wait={wait}{duration}  {}\n       {}",
+                row.cwd, row.label
+            )?;
+            if row.blocking {
+                writeln!(out, "       Output went to the caller.")?;
+            }
+        } else {
+            let width = display.width.map(|width| {
+                width
+                    .saturating_sub(iw + sw + mw + 2 + bar_width + suffix.len())
+                    .max(1)
+            });
+            if let Some(width) = width {
+                if note.chars().count() > width
+                    && let Some((available, needed)) = note.split_once(" GiB available; ")
+                    && let Some(needed) =
+                        needed.strip_suffix(" GiB needed including desktop reserve")
+                {
+                    note = format!("{available}/{needed} GiB avail/need");
+                }
+                if !note.is_empty() && note.chars().count() + 3 >= width {
+                    command.clear();
+                }
+            }
+            let details = match (note.is_empty(), command.is_empty()) {
+                (false, false) => format!("{note} | {command}"),
+                (false, true) => note,
+                _ => command,
+            };
+            let details = details
+                .replace("\r\n", "\n")
+                .split_inclusive([
+                    '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}',
+                    '\u{2029}',
+                ])
+                .map(|line| {
+                    line.trim_end_matches([
+                        '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}',
+                        '\u{2029}',
+                    ])
+                })
+                .collect::<Vec<_>>()
+                .join("\\n")
+                .replace('\t', "\\t");
+            writeln!(
+                out,
+                "{prefix}{}",
+                width.map_or_else(|| details.clone(), |width| clip(&details, width))
+            )?;
+        }
+    }
+    if hidden != 0 {
+        writeln!(
+            out,
+            "({hidden} older finished jobs hidden; headroom status --all)"
+        )?;
+    }
+    Ok(())
+}
+
+pub fn render_live_frame(
+    out: &mut impl Write,
+    snapshot: &StatusSnapshot,
+    id: Option<i64>,
+    all: bool,
+    display: Display,
+    height: usize,
+    clock: &str,
+) -> Fallible<()> {
+    let mut frame = Vec::new();
+    render_status(&mut frame, snapshot, id, all, display)?;
+    write!(out, "\x1b[HLive queue   {clock}   Ctrl-C to exit\x1b[K")?;
+    for line in std::str::from_utf8(&frame)?
+        .lines()
+        .take(height.saturating_sub(1))
+    {
+        write!(out, "\n{line}\x1b[K")?;
+    }
+    write!(out, "\x1b[J")?;
+    Ok(())
+}
+
+/// Read the queue using the current DB schema. The daemon integration supplies
+/// the same snapshot to the live renderer on each refresh.
+pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
+    let db = db::read_only(paths)?;
+    // Older databases do not have wait_category until the admission migration.
+    let has_category: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='wait_category')",
+        [],
+        |row| row.get(0),
+    )?;
+    let category = if has_category {
+        "wait_category"
+    } else {
+        "NULL"
+    };
+    let mut query = db.prepare(&format!(
+        "SELECT id,state,exit_code,service_result,memory_gib,quiet,pin_cpu,wait_reason,
+                argv,label,cwd,blocking,submitted,started,finished,{category} FROM jobs"
+    ))?;
+    let root = Path::new("/sys/fs/cgroup");
+    let uid = rustix::process::getuid().as_raw();
+    let user_slice = format!("user-{uid}.slice");
+    let manager = format!("user@{uid}.service");
+    let batch = root
+        .join("user.slice")
+        .join(user_slice)
+        .join(manager)
+        .join("background.slice")
+        .join(&paths.slice);
+    let mut rows = query.query([])?;
+    let mut jobs = Vec::new();
+    while let Some(row) = rows.next()? {
+        let state = match row.get::<_, String>(1)?.as_str() {
+            "running" => State::Executing,
+            "launching" => State::Starting,
+            "done" | "oom" => State::Finished,
+            "interrupted" => State::Interrupted,
+            "canceled" => State::Canceled,
+            "waiting" if row.get::<_, Option<String>>(15)?.as_deref() == Some("max_parallel") => {
+                State::Queued
+            }
+            _ => State::Waiting,
+        };
+        let id = row.get(0)?;
+        let used_bytes = (state == State::Executing)
+            .then(|| host::cgroup_used(&batch.join(paths.unit(id))).ok())
+            .flatten();
+        jobs.push(StatusRow {
+            id,
+            state,
+            used_bytes,
+            exit_code: row.get(2)?,
+            oom: row.get::<_, Option<String>>(3)?.as_deref() == Some("oom-kill")
+                || row.get::<_, String>(1)? == "oom",
+            memory_gib: row.get(4)?,
+            quiet: row.get(5)?,
+            pin_cpu: row.get(6)?,
+            reason: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            argv: serde_json::from_str(&row.get::<_, String>(8)?)?,
+            label: row.get(9)?,
+            cwd: row.get(10)?,
+            blocking: row.get(11)?,
+            submitted: row.get(12)?,
+            started: row.get(13)?,
+            finished: row.get(14)?,
+        });
+    }
+    Ok(StatusSnapshot {
+        rows: jobs,
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs_f64(),
+        host_memory: host::host_memory(Path::new("/proc")).ok(),
+        batch_used_bytes: host::cgroup_used(&batch).ok(),
+        admission_reason: control::hold_reason(&paths.control)?.into(),
+        reservation: user_work::reserved(&paths.control)?,
+        affinity_cpus: host::sched_getaffinity(0)?.len(),
+    })
+}
+
+pub fn show(paths: &Paths, id: Option<i64>, all: bool) -> Fallible<()> {
+    let snapshot = snapshot(paths)?;
+    render_status(
+        &mut io::stdout().lock(),
+        &snapshot,
+        id,
+        all,
+        Display::stdout(),
+    )
+}
+
+/// Preserve the input object order, which Python uses for JSON and detail rows.
+pub(crate) enum Json {
+    Object(Vec<(String, Json)>),
+    Array(Vec<Json>),
+    Scalar(Value),
+}
+
+mod ordered {
+    use super::Json;
+    use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+    struct Ordered(Json);
+    impl<'de> serde::Deserialize<'de> for Ordered {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(OrderedVisitor).map(Self)
+        }
+    }
+    struct OrderedVisitor;
+    impl<'de> Visitor<'de> for OrderedVisitor {
+        type Value = Json;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("JSON")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Json, M::Error> {
+            let mut fields = Vec::new();
+            while let Some((key, Ordered(value))) = map.next_entry()? {
+                fields.push((key, value));
+            }
+            Ok(Json::Object(fields))
+        }
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Json, S::Error> {
+            let mut values = Vec::new();
+            while let Some(Ordered(value)) = seq.next_element()? {
+                values.push(value);
+            }
+            Ok(Json::Array(values))
+        }
+        fn visit_bool<E: de::Error>(self, value: bool) -> Result<Json, E> {
+            Ok(Json::Scalar(value.into()))
+        }
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Json, E> {
+            Ok(Json::Scalar(value.into()))
+        }
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Json, E> {
+            Ok(Json::Scalar(value.into()))
+        }
+        fn visit_f64<E: de::Error>(self, value: f64) -> Result<Json, E> {
+            Ok(Json::Scalar(value.into()))
+        }
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Json, E> {
+            Ok(Json::Scalar(value.into()))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Json, E> {
+            Ok(Json::Scalar(serde_json::Value::Null))
+        }
+    }
+    pub(super) fn parse(raw: &str) -> serde_json::Result<Json> {
+        serde_json::from_str::<Ordered>(raw).map(|ordered| ordered.0)
+    }
+}
+
+fn json_string(value: &str) -> String {
+    let encoded = serde_json::to_string(value).unwrap();
+    let mut output = String::new();
+    for character in encoded.chars() {
+        if character <= '~' {
+            output.push(character);
+        } else {
+            for unit in character.encode_utf16(&mut [0; 2]) {
+                use std::fmt::Write as _;
+                write!(output, "\\u{unit:04x}").unwrap();
+            }
+        }
+    }
+    output
+}
+
+impl Json {
+    pub(crate) fn parse(raw: &str) -> serde_json::Result<Self> {
+        ordered::parse(raw)
+    }
+    pub(crate) fn fields(&self) -> &[(String, Self)] {
+        match self {
+            Self::Object(fields) => fields,
+            _ => &[],
+        }
+    }
+    pub(crate) fn get(&self, key: &str) -> &Self {
+        self.fields()
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+            .unwrap_or(&Self::Scalar(Value::Null))
+    }
+    pub(crate) fn value(&self) -> &Value {
+        match self {
+            Self::Scalar(value) => value,
+            _ => &Value::Null,
+        }
+    }
+    pub(crate) fn dump(&self) -> String {
+        match self {
+            Self::Object(fields) => format!(
+                "{{{}}}",
+                fields
+                    .iter()
+                    .map(|(key, value)| format!("{}: {}", json_string(key), value.dump()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Array(items) => format!(
+                "[{}]",
+                items.iter().map(Self::dump).collect::<Vec<_>>().join(", ")
+            ),
+            Self::Scalar(Value::String(text)) => json_string(text),
+            Self::Scalar(Value::Number(number)) if number.is_f64() => {
+                let value = format!("{:?}", number.as_f64().unwrap());
+                if let Some((mantissa, exponent)) = value.split_once('e') {
+                    format!("{mantissa}e{:+03}", exponent.parse::<i32>().unwrap())
+                } else {
+                    value
+                }
+            }
+            Self::Scalar(value) => value.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum HistoryFormat {
+    Table,
+    Details,
+    Json,
+}
+
+fn local_timestamp(time: f64) -> String {
+    let whole = time.floor();
+    let carry = ((time - whole) * 1_000_000.0).round_ties_even() == 1_000_000.0;
+    let seconds = whole as libc::time_t + i64::from(carry);
+    let mut date = std::mem::MaybeUninit::uninit();
+    // localtime_r uses the process timezone, as datetime.fromtimestamp does.
+    if unsafe { libc::localtime_r(&seconds, date.as_mut_ptr()) }.is_null() {
+        return "-".into();
+    }
+    let date = unsafe { date.assume_init() };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        date.tm_year + 1900,
+        date.tm_mon + 1,
+        date.tm_mday,
+        date.tm_hour,
+        date.tm_min,
+        date.tm_sec
+    )
+}
+
+/// Each record is the original stored JSON object.
+pub fn render_history(
+    out: &mut impl Write,
+    records: &[String],
+    format: HistoryFormat,
+    quiet_only: bool,
+    display: Display,
+) -> Fallible<()> {
+    let mut records = records
+        .iter()
+        .map(|raw| Json::parse(raw))
+        .collect::<Result<Vec<_>, _>>()?;
+    let timestamp = |row: &Json| {
+        row.get("started")
+            .value()
+            .as_f64()
+            .filter(|v| *v != 0.0)
+            .or_else(|| row.get("canceled_at").value().as_f64())
+            .unwrap_or_default()
+    };
+    records.sort_by(|a, b| timestamp(a).total_cmp(&timestamp(b)));
+    if quiet_only {
+        records.retain(|row| row.get("quiet").value().as_bool() == Some(true));
+    }
+    if matches!(format, HistoryFormat::Json) {
+        writeln!(out, "{}", Json::Array(records).dump())?;
+        return Ok(());
+    }
+    if records.is_empty() {
+        writeln!(out, "No matching job history.")?;
+        return Ok(());
+    }
+    let narrow = display.width.is_some_and(|width| width < 110);
+    let details = matches!(format, HistoryFormat::Details);
+    let mut header = "STARTED              RESULT      WAIT(s)   RUN(s)   CPUs  AVG GiB  PEAK GiB  REQ GiB  MODE".to_owned();
+    if !narrow {
+        header.push_str("   COMMAND");
+    }
+    writeln!(out, "{}", styled(&header, "1", display.color))?;
+    for row in &records {
+        let fmt = |key, width, precision, divisor| {
+            row.get(key).value().as_f64().map_or_else(
+                || format!("{:>width$}", "-"),
+                |value| format!("{:>width$.precision$}", value / divisor),
+            )
+        };
+        let code = row.get("exit_code").value();
+        let (result, color) = if row.get("started").value().is_null() {
+            ("Canceled".into(), "33")
+        } else if code.as_i64() == Some(0) {
+            ("OK".into(), "32")
+        } else {
+            (format!("Exit {code}"), "31")
+        };
+        let mode = if row.get("quiet").value().as_bool() == Some(true) {
+            "quiet"
+        } else {
+            "batch"
+        };
+        let padding = " ".repeat(9_usize.saturating_sub(result.len()));
+        let date = local_timestamp(timestamp(row));
+        let fields = format!(
+            " {}  {}  {}  {}  {}  {}  {mode:<5}  ",
+            fmt("wait_seconds", 7, 1, 1.0),
+            fmt("run_seconds", 7, 1, 1.0),
+            fmt("job_cpus", 5, 1, 1.0),
+            fmt("mean_rss_bytes", 7, 2, GIB),
+            fmt("peak_rss_bytes", 8, 2, GIB),
+            fmt("memory_gib", 7, 1, 1.0)
+        );
+        let prefix_width = date.len() + 2 + result.len() + padding.len() + fields.len();
+        let summary = format!(
+            "{date}  {}{padding}{fields}",
+            styled(&result, color, display.color)
+        );
+        let mut command = match row.get("command") {
+            Json::Array(argv) => shell_join(
+                &argv
+                    .iter()
+                    .filter_map(|arg| arg.value().as_str().map(str::to_owned))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => String::new(),
+        };
+        if !details && let Some(width) = display.width {
+            command = clip(
+                &command,
+                width
+                    .saturating_sub(if narrow { 2 } else { prefix_width })
+                    .max(16),
+            );
+        }
+        if narrow {
+            writeln!(out, "{}\n  {command}", summary.trim_end())?;
+        } else {
+            writeln!(out, "{summary}{command}")?;
+        }
+        if details {
+            writeln!(
+                out,
+                "  CPU   OPEN% {}   HOST% {}   UNDER50% {}   BACKLOG/LOW% {}   JOB% {}",
+                fmt("opening_host_pct", 1, 1, 1.0),
+                fmt("host_pct", 1, 1, 1.0),
+                fmt("time_under_50_pct", 1, 1, 1.0),
+                fmt("backlog_pct_of_low", 1, 1, 1.0),
+                fmt("job_host_cpu_pct", 1, 1, 1.0)
+            )?;
+            let waits = row.get("wait_seconds_by_reason").fields();
+            if !waits.is_empty() {
+                writeln!(
+                    out,
+                    "  Waits: {}",
+                    waits
+                        .iter()
+                        .map(|(key, value)| format!(
+                            "{key} {:.1}s",
+                            value.value().as_f64().unwrap_or_default()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )?;
+            }
+            for (limit, shortfall) in row.get("max_memory_shortfall_gib").fields() {
+                writeln!(
+                    out,
+                    "  {limit} maximum shortfall: {:.2} GiB",
+                    shortfall.value().as_f64().unwrap_or_default()
+                )?;
+            }
+            let diag = row.get("quiet_diagnostics");
+            if !diag.fields().is_empty() {
+                writeln!(out, "  Quiet: {}", diag.dump())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn show_history(paths: &Paths, format: HistoryFormat, quiet_only: bool) -> Fallible<()> {
+    let records = if paths.database().try_exists()? {
+        crate::timeline::history_records(&db::read_only(paths)?)?
+    } else {
+        Vec::new()
+    };
+    render_history(
+        &mut io::stdout().lock(),
+        &records,
+        format,
+        quiet_only,
+        Display::stdout(),
+    )
+}
+
+pub fn show_live(paths: &Paths, id: Option<i64>, all: bool) -> Fallible<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut interrupt =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+            let terminal = io::stdout().is_terminal()
+                && std::env::var_os("TERM").as_deref() != Some("dumb".as_ref());
+            let mut out = io::stdout().lock();
+            if terminal {
+                write!(out, "{LIVE_ENTER}")?;
+                out.flush()?;
+            }
+            let result: Fallible<()> = async {
+                loop {
+                    let start = tokio::time::Instant::now();
+                    let snapshot = snapshot(paths)?;
+                    let display = Display::stdout();
+                    if terminal {
+                        let clock = local_timestamp(snapshot.now);
+                        let clock = clock.split_once('T').map_or("-", |(_, clock)| clock);
+                        render_live_frame(
+                            &mut out,
+                            &snapshot,
+                            id,
+                            all,
+                            display,
+                            terminal_lines(),
+                            clock,
+                        )?;
+                    } else {
+                        render_status(&mut out, &snapshot, id, all, display)?;
+                        writeln!(out)?;
+                    }
+                    out.flush()?;
+                    tokio::select! {
+                        _ = interrupt.recv() => return Ok(()),
+                        _ = tokio::time::sleep_until(start + LIVE_REFRESH) => {}
+                    }
+                }
+            }
+            .await;
+            if terminal {
+                let restore = write!(out, "{LIVE_EXIT}").and_then(|()| out.flush());
+                result?;
+                restore?;
+            } else {
+                result?;
+            }
+            Ok(())
+        })
+}
+
+fn terminal_lines() -> usize {
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    // TIOCGWINSZ initializes size on a terminal.
+    unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) };
+    std::env::var("LINES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(if size.ws_row == 0 {
+            24
+        } else {
+            size.ws_row.into()
+        })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::process::Command;
+
+    pub(crate) fn python(script: &str, args: &[&str]) -> Vec<u8> {
+        let output = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    #[test]
+    fn status_matches_python_at_two_widths() {
+        let reason = "4.5 GiB available; 6.7 GiB needed including desktop reserve";
+        let make_row = |id, state, argv: &[&str]| StatusRow {
+            id,
+            state,
+            exit_code: (id == 3).then_some(1),
+            oom: false,
+            memory_gib: 4.0,
+            used_bytes: (id == 1).then_some(2 << 30),
+            quiet: id == 2,
+            pin_cpu: (id == 1).then_some(4),
+            reason: if id == 2 {
+                reason.into()
+            } else {
+                String::new()
+            },
+            argv: argv.iter().map(|arg| (*arg).into()).collect(),
+            cwd: "/tmp".into(),
+            label: "fixture".into(),
+            blocking: false,
+            submitted: 1_000.0,
+            started: (id != 2).then_some(1_003.0),
+            finished: (id == 3).then_some(1_006.0),
+        };
+        let snapshot = StatusSnapshot {
+            now: 1_010.0,
+            host_memory: Some((16 << 30, 4 << 30)),
+            batch_used_bytes: Some(2 << 30),
+            rows: vec![
+                make_row(3, State::Finished, &["first\nsecond"]),
+                make_row(2, State::Waiting, &["bench", "two words"]),
+                make_row(1, State::Executing, &["build"]),
+            ],
+            ..StatusSnapshot::default()
+        };
+        for width in [80, 160] {
+            let expected = python(
+                r#"
+import os, sys
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+from test_headroom import hr, task, entry
+os.environ['COLUMNS'] = sys.argv[1]
+when = lambda seconds: datetime.fromtimestamp(seconds).astimezone().isoformat()
+tasks = [task('3', 'Done', {'Failed': 1}), task('2', 'Running'), task('1', 'Running')]
+for t in tasks:
+    t.update(created_at=when(1000), path='/tmp', label='fixture')
+    t['envs']['HEADROOM_TOKEN'] = t['id']
+tasks[0]['status']['Done'].update(start=when(1003), end=when(1006))
+jobs = {'1': dict(entry(1, admitted=True), pid=123, changed=1003, reason='', pin_cpu=4),
+        '2': dict(entry(2, quiet=True), reason=sys.argv[2])}
+requests = [hr.SimpleNamespace(memory=4, command=cmd, quiet=i==1)
+            for i, cmd in enumerate([['first\nsecond'], ['bench', 'two words'], ['build']])]
+class Clock(datetime):
+    @classmethod
+    def now(cls): return datetime.fromtimestamp(1010)
+frame = hr.TerminalFrame()
+with (hr.redirect_stdout(frame), patch.object(hr, 'datetime', Clock),
+      patch.object(hr, 'ledger', return_value=jobs),
+      patch.object(hr, 'hold_reason', return_value=''),
+      patch.object(hr.user_work, 'reserved', return_value=None),
+      patch.object(hr, 'host_memory', return_value=dict(MemTotal=16*hr.GIB, MemAvailable=4*hr.GIB)),
+      patch.object(hr, 'own_cgroup', return_value=Path('/headroom.service')),
+      patch.object(hr, 'cgroup_processes', return_value=({}, {})),
+      patch.object(hr, 'cgroup_used', return_value=2*hr.GIB),
+      patch.object(hr, 'process_tree_rss', return_value=2*hr.GIB),
+      patch.object(hr, 'task_request', side_effect=requests)):
+    hr.status(tasks)
+sys.stdout.write(frame.getvalue())
+"#,
+                &[&width.to_string(), reason],
+            );
+            let mut actual = Vec::new();
+            render_status(
+                &mut actual,
+                &snapshot,
+                None,
+                false,
+                Display {
+                    width: Some(width),
+                    color: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(actual).unwrap(),
+                String::from_utf8(expected).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn status_modes_keep_recent_results_and_restore_details() {
+        let row = |id, state| StatusRow {
+            id,
+            state,
+            exit_code: Some(0),
+            oom: id == 6,
+            memory_gib: 4.0,
+            used_bytes: None,
+            quiet: id == 8,
+            pin_cpu: None,
+            reason: "waiting for an earlier quiet benchmark".into(),
+            argv: vec!["cmd".into()],
+            label: "fixture".into(),
+            cwd: "/tmp".into(),
+            blocking: id == 9,
+            submitted: 1000.0,
+            started: (id <= 7).then_some(1001.0),
+            finished: (id <= 7).then_some(1002.0),
+        };
+        let snapshot = StatusSnapshot {
+            rows: (1..=6)
+                .map(|id| row(id, State::Finished))
+                .chain([
+                    row(7, State::Interrupted),
+                    row(8, State::Executing),
+                    row(9, State::Waiting),
+                    row(10, State::Queued),
+                    row(11, State::Canceled),
+                ])
+                .collect(),
+            now: 1010.0,
+            ..StatusSnapshot::default()
+        };
+        let mut output = Vec::new();
+        render_status(&mut output, &snapshot, None, false, Display::default()).unwrap();
+        let recent = String::from_utf8(output).unwrap();
+        assert!(recent.ends_with("(2 older finished jobs hidden; headroom status --all)\n"));
+        assert!(recent.contains("Failed (oom)"));
+        assert!(recent.contains("Interrupted"));
+        assert!(recent.contains("waiting for an earlier quiet benchmark #8"));
+        assert!(!recent.contains("#11"));
+        let mut output = Vec::new();
+        render_status(&mut output, &snapshot, None, true, Display::default()).unwrap();
+        let all = String::from_utf8(output).unwrap();
+        assert!(all.lines().any(|line| line.starts_with("#1 ")));
+        assert!(!all.contains("older finished jobs hidden"));
+
+        let mut output = Vec::new();
+        render_status(&mut output, &snapshot, Some(9), false, Display::default()).unwrap();
+        let single = String::from_utf8(output).unwrap();
+        assert!(single.ends_with(
+            "       wait=10s  /tmp\n       fixture\n       Output went to the caller.\n"
+        ));
+        assert!(single.contains("       waiting for an earlier quiet benchmark #8"));
+
+        let mut output = Vec::new();
+        render_live_frame(
+            &mut output,
+            &snapshot,
+            None,
+            false,
+            Display {
+                width: Some(80),
+                color: true,
+            },
+            2,
+            "12:34:56",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            concat!(
+                "\x1b[HLive queue   12:34:56   Ctrl-C to exit\x1b[K\n",
+                "\x1b[1m1 executing   1 waiting for admission   1 queued\x1b[0m\x1b[K\x1b[J"
+            )
+        );
+    }
+
+    #[test]
+    fn history_matches_python() {
+        let records = [
+            r#"{"started":2000.5,"exit_code":75,"quiet":true,"command":["bench","café 😀"],"memory_gib":4.0,"mean_rss_bytes":1073741824,"peak_rss_bytes":2147483648,"wait_seconds":9.3,"job_cpus":1.1,"wait_seconds_by_reason":{"max_parallel":2.0,"hold":5.6},"max_memory_shortfall_gib":{"host":1.23},"quiet_diagnostics":{"x":1e-07},"max_process_rss_bytes":null}"#.to_owned(),
+            r#"{"started":null,"canceled_at":1000.0,"exit_code":125,"quiet":false,"command":["cancel","a'b"],"wait_seconds":4.0}"#.to_owned(),
+        ];
+        for (format, quiet, width, flags) in [
+            (HistoryFormat::Table, false, 140, ""),
+            (HistoryFormat::Table, false, 95, ""),
+            (HistoryFormat::Details, false, 140, "details"),
+            (HistoryFormat::Table, true, 140, "quiet"),
+            (HistoryFormat::Json, false, 140, "json"),
+        ] {
+            let expected = python(
+                r#"
+import os, sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from test_headroom import hr
+flags, os.environ['COLUMNS'], *records = sys.argv[1:]
+frame = hr.TerminalFrame()
+with TemporaryDirectory() as directory:
+    for i, record in enumerate(records):
+        (Path(directory) / f'{i}.json').write_text(record)
+    with hr.redirect_stdout(frame), patch.object(hr, 'HISTORY', Path(directory)):
+        hr.history(flags == 'json', flags == 'quiet', flags == 'details')
+sys.stdout.write(frame.getvalue())
+"#,
+                &[flags, &width.to_string(), &records[0], &records[1]],
+            );
+            let mut actual = Vec::new();
+            render_history(
+                &mut actual,
+                &records,
+                format,
+                quiet,
+                Display {
+                    width: Some(width),
+                    color: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(actual).unwrap(),
+                String::from_utf8(expected).unwrap()
+            );
+        }
+    }
+}

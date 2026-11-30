@@ -1,0 +1,7 @@
+[Unit]
+Description=Headroom batch jobs
+
+[Slice]
+MemoryMax=95%
+CPUWeight=30
+IOWeight=30

@@ -1,0 +1,11 @@
+[Unit]
+Description=Headroom scheduler socket
+
+[Socket]
+ListenStream=%t/headroom/sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

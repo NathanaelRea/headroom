@@ -1,0 +1,14 @@
+[Unit]
+Description=Headroom scheduler
+Requires=headroom.socket
+Wants=background-headroom.slice
+After=headroom.socket background-headroom.slice
+
+[Service]
+ExecStart=%h/.local/bin/hr _daemon
+Slice=background.slice
+Restart=on-failure
+UMask=0077
+RuntimeDirectory=headroom
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes

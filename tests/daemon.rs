@@ -1,0 +1,727 @@
+use std::{
+    ffi::OsString,
+    fs, io,
+    os::{
+        fd::{FromRawFd, OwnedFd},
+        unix::{ffi::OsStringExt, net::UnixStream, process::ExitStatusExt},
+    },
+    path::PathBuf,
+    process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+const HR: &str = env!("CARGO_BIN_EXE_hr");
+
+struct Instance {
+    root: PathBuf,
+    name: String,
+    daemon: Option<Child>,
+}
+
+impl Instance {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "test{}x{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let root = std::env::temp_dir().join(format!("hr{name}"));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/config.toml"),
+            "default_job_gib = 0.05\ndesktop_reserve_gib = 0.05\nmax_parallel = 4\nquiet_seconds = 0.3\nquiet_idle_cpus = 100000\nquiet_core_busy_percent = 100\nquiet_external_cpus = 100000\n",
+        ).unwrap();
+        Self {
+            root,
+            name,
+            daemon: None,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(HR);
+        command
+            .env("XDG_RUNTIME_DIR", &self.root)
+            .env("HEADROOM_INSTANCE", &self.name)
+            .env("HEADROOM_STATE_DIR", self.root.join("state"))
+            .env("HEADROOM_CONFIG_DIR", self.root.join("config"))
+            .env("HEADROOM_RUNTIME_DIR", self.root.join("run"));
+        command
+    }
+
+    fn start(&mut self) {
+        self.start_with_fault(None);
+    }
+
+    fn start_with_fault(&mut self, fault: Option<&str>) {
+        let _ = fs::remove_file(self.root.join("run/sock"));
+        let mut command = self.command();
+        if let Some(point) = fault {
+            command.env("HEADROOM_TEST_CRASH_AT", point);
+        }
+        self.daemon = Some(command.arg("_daemon").spawn().unwrap());
+        eventually(|| UnixStream::connect(self.root.join("run/sock")).is_ok());
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.daemon.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn hr(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
+    }
+
+    fn submit(&self, script: &str) -> String {
+        let output = self
+            .command()
+            .env("HRTEST_SECRET", "private-test-value")
+            .args(["--env", "HRTEST_SECRET", "--", "/bin/sh", "-c", script])
+            .output()
+            .unwrap();
+        success(output).trim().to_owned()
+    }
+
+    fn unit(&self, id: &str) -> String {
+        format!("hr{}-job-{id}.service", self.name)
+    }
+
+    fn running(&self, id: &str) {
+        eventually(|| self.field(id, "state").as_deref() == Some("running"));
+    }
+
+    fn field(&self, id: &str, column: &str) -> Option<String> {
+        let db = rusqlite::Connection::open_with_flags(
+            self.root.join("state/scheduler.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()?;
+        db.query_row(
+            &format!("SELECT CAST({column} AS TEXT) FROM jobs WHERE id=?"),
+            [id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten()
+    }
+
+    fn run_command(&self, script: &str) -> Command {
+        let mut command = self.command();
+        command.args(["run", "--", "/bin/sh", "-c", script]);
+        command
+    }
+
+    fn wait(&self, id: &str) -> Output {
+        self.hr(&["wait", "--timeout", "10", id])
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = systemctl(&["stop", &format!("hr{}-job-*.service", self.name)]);
+        let _ = systemctl(&["stop", &format!("background-headroom{}.slice", self.name)]);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn systemctl(args: &[&str]) -> io::Result<Output> {
+    Command::new("systemctl").arg("--user").args(args).output()
+}
+
+fn success(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn eventually(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "condition timed out");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn detached_exit_and_environment_privacy() {
+    let mut instance = Instance::new();
+    let config = instance.root.join("config");
+    let legacy = instance.root.join("legacy-fixture");
+    fs::create_dir(&legacy).unwrap();
+    fs::write(
+        config.join("pueue.yml"),
+        serde_json::json!({
+            "shared": {"pueue_directory": legacy}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(legacy.join("state.json"), r#"{"tasks":{"53":{},"12":{}}}"#).unwrap();
+    instance.start();
+    let id = instance.submit(&format!(
+        "test \"$HRTEST_SECRET\" = private-test-''value || exit 9; '{}' -- /bin/echo output || exit 8; sleep 1; exit 7",
+        HR
+    ));
+    assert_eq!(id, "54");
+    instance.running(&id);
+    let properties = success(systemctl(&["show", &instance.unit(&id)]).unwrap());
+    assert!(properties.contains("ActiveState=active"));
+    assert!(!properties.contains("private-test-value"));
+    let output = instance.wait(&id);
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(instance.field(&id, "exit_code").as_deref(), Some("7"));
+    assert_eq!(success(instance.hr(&["log", &id])), "output\n");
+}
+
+#[test]
+fn cancel_running_job() {
+    let mut instance = Instance::new();
+    instance.start();
+    let id = instance.submit("exec sleep 45");
+    instance.running(&id);
+    assert_eq!(
+        instance
+            .hr(&["wait", "--timeout", "0.1", &id])
+            .status
+            .code(),
+        Some(124)
+    );
+    success(instance.hr(&["cancel", &id]));
+    assert_eq!(instance.wait(&id).status.code(), Some(143));
+    eventually(|| {
+        !systemctl(&["is-active", "--quiet", &instance.unit(&id)])
+            .unwrap()
+            .status
+            .success()
+    });
+    let db = rusqlite::Connection::open(instance.root.join("state/scheduler.sqlite3")).unwrap();
+    let history: String = db
+        .query_row("SELECT record FROM history", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&history).unwrap()["exit_code"],
+        143
+    );
+}
+
+#[test]
+fn running_job_survives_daemon_restart() {
+    let mut instance = Instance::new();
+    instance.start();
+    let release = instance.root.join("release");
+    let id = instance.submit(&format!(
+        "while ! test -e '{}'; do sleep .05; done; exit 7",
+        release.display()
+    ));
+    instance.running(&id);
+    instance.stop();
+    let unit = instance.unit(&id);
+    let pid = success(systemctl(&["show", "-p", "MainPID", "--value", &unit]).unwrap());
+    assert_ne!(pid.trim(), "0");
+    instance.start();
+    instance.running(&id);
+    assert_eq!(
+        success(systemctl(&["show", "-p", "MainPID", "--value", &unit]).unwrap()),
+        pid
+    );
+    fs::write(release, "").unwrap();
+    assert_eq!(instance.wait(&id).status.code(), Some(7));
+}
+
+#[test]
+fn socket_activation_queues_during_restart() {
+    let instance = Instance::new();
+    let unit = format!("hr{}-activation", instance.name);
+    struct Activation(String);
+    impl Drop for Activation {
+        fn drop(&mut self) {
+            let _ = systemctl(&[
+                "stop",
+                &format!("{}.socket", self.0),
+                &format!("{}.service", self.0),
+            ]);
+            let _ = systemctl(&["reset-failed", &format!("{}.service", self.0)]);
+        }
+    }
+    let _cleanup = Activation(unit.clone());
+    let runtime = instance.root.join("run");
+    success(
+        Command::new("systemd-run")
+            .args([
+                "--user",
+                &format!("--unit={unit}"),
+                &format!(
+                    "--socket-property=ListenStream={}",
+                    runtime.join("sock").display()
+                ),
+                "--socket-property=SocketMode=0600",
+                "--socket-property=DirectoryMode=0700",
+                "--property=ExecStartPre=/bin/sleep 1",
+                &format!("--setenv=HEADROOM_INSTANCE={}", instance.name),
+                &format!("--setenv=XDG_RUNTIME_DIR={}", instance.root.display()),
+                &format!("--setenv=HEADROOM_RUNTIME_DIR={}", runtime.display()),
+                &format!(
+                    "--setenv=HEADROOM_STATE_DIR={}",
+                    instance.root.join("state").display()
+                ),
+                &format!(
+                    "--setenv=HEADROOM_CONFIG_DIR={}",
+                    instance.root.join("config").display()
+                ),
+                HR,
+                "_daemon",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let id = instance.submit("exit 7");
+    assert_eq!(instance.wait(&id).status.code(), Some(7));
+    success(systemctl(&["stop", &format!("{unit}.service")]).unwrap());
+    success(systemctl(&["is-active", &format!("{unit}.socket")]).unwrap());
+
+    let mut submit = instance
+        .command()
+        .args(["--", "/bin/true"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    eventually(|| {
+        success(
+            systemctl(&[
+                "show",
+                "--value",
+                "-p",
+                "ActiveState",
+                &format!("{unit}.service"),
+            ])
+            .unwrap(),
+        )
+        .trim()
+            == "activating"
+    });
+    assert!(submit.try_wait().unwrap().is_none());
+    let next_id = success(submit.wait_with_output().unwrap());
+    assert_eq!(instance.wait(next_id.trim()).status.code(), Some(0));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn crash_after_launch_commit_never_runs_job() {
+    let mut instance = Instance::new();
+    instance.start_with_fault(Some("after-launching-write"));
+    let marker = instance.root.join("marker");
+    let id = instance.submit(&format!("touch '{}'", marker.display()));
+    assert_eq!(
+        instance.daemon.take().unwrap().wait().unwrap().signal(),
+        Some(libc::SIGKILL)
+    );
+    assert_eq!(instance.field(&id, "state").as_deref(), Some("launching"));
+    instance.start();
+    assert_eq!(instance.wait(&id).status.code(), Some(1));
+    assert_eq!(instance.field(&id, "state").as_deref(), Some("interrupted"));
+    assert!(!marker.exists());
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn crash_before_result_ingestion_never_relaunches_job() {
+    let mut instance = Instance::new();
+    instance.start_with_fault(Some("after-unit-exit"));
+    let marker = instance.root.join("marker");
+    let id = instance.submit(&format!("echo once >> '{}'; exit 7", marker.display()));
+    assert_eq!(
+        instance.daemon.take().unwrap().wait().unwrap().signal(),
+        Some(libc::SIGKILL)
+    );
+    assert!(
+        instance
+            .root
+            .join(format!("state/results/{id}.json"))
+            .exists()
+    );
+    instance.start();
+    assert_eq!(instance.wait(&id).status.code(), Some(7));
+    assert_eq!(fs::read_to_string(marker).unwrap(), "once\n");
+}
+
+#[test]
+fn ingest_result_written_while_daemon_is_down() {
+    let mut instance = Instance::new();
+    instance.start();
+    let release = instance.root.join("release");
+    let id = instance.submit(&format!(
+        "while ! test -e '{}'; do sleep .05; done; exit 7",
+        release.display()
+    ));
+    instance.running(&id);
+    instance.stop();
+    fs::write(release, "").unwrap();
+    eventually(|| {
+        instance
+            .root
+            .join(format!("state/results/{id}.json"))
+            .exists()
+    });
+    instance.start();
+    assert_eq!(instance.wait(&id).status.code(), Some(7));
+}
+
+#[test]
+fn blocking_exit_codes_and_tty() {
+    let mut instance = Instance::new();
+    instance.start();
+    for (script, code) in [("echo output", 0), ("exit 7", 7), ("kill -TERM $$", 143)] {
+        let output = instance.run_command(script).output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            if code == 0 { &b"output\n"[..] } else { &[] }
+        );
+        assert!(output.stderr.is_empty());
+    }
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: both output pointers are valid; null optional parameters select defaults.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0
+    );
+    // SAFETY: openpty returned two owned descriptors.
+    let (_master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    assert!(
+        instance
+            .run_command("test -t 1 && ! test -t 0")
+            .stdout(Stdio::from(slave))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(success(instance.hr(&["log", "4"])).contains("Output went to the caller"));
+    assert!(success(instance.hr(&["status", "4"])).contains("Output went to the caller"));
+}
+
+#[test]
+fn blocking_oom_is_recorded() {
+    if std::env::var("HEADROOM_TEST_OOM").as_deref() != Ok("1") {
+        eprintln!("skipping OOM integration test (set HEADROOM_TEST_OOM=1 to enable)");
+        return;
+    }
+
+    let mut instance = Instance::new();
+    instance.start();
+    let release = instance.root.join("release");
+    let mut caller = instance.run_command(&format!(
+        "while ! test -e '{}'; do sleep .05; done; exec python3 -c 'x = bytearray(256 * 1024 * 1024)'",
+        release.display(),
+    )).spawn().unwrap();
+    instance.running("1");
+    success(
+        systemctl(&[
+            "set-property",
+            "--runtime",
+            &instance.unit("1"),
+            "MemoryMax=64M",
+        ])
+        .unwrap(),
+    );
+    fs::write(release, "").unwrap();
+    assert_eq!(caller.wait().unwrap().code(), Some(137));
+    assert_eq!(
+        instance.field("1", "service_result").as_deref(),
+        Some("oom-kill")
+    );
+}
+
+#[test]
+fn hold_and_quiet_job_preserve_order() {
+    let mut instance = Instance::new();
+    instance.start();
+    success(instance.hr(&["hold"]));
+    let quiet = success(instance.hr(&["--quiet", "--", "/bin/sleep", "1"]));
+    let quiet = quiet.trim();
+    let next = instance.submit("true");
+    eventually(|| instance.field(quiet, "wait_reason").as_deref() == Some("manually held"));
+    assert_eq!(instance.field(&next, "state").as_deref(), Some("waiting"));
+    success(instance.hr(&["resume"]));
+    instance.running(quiet);
+    assert_eq!(instance.field(&next, "state").as_deref(), Some("waiting"));
+    assert_eq!(instance.wait(quiet).status.code(), Some(0));
+    assert_eq!(instance.wait(&next).status.code(), Some(0));
+    let waits = instance.field(quiet, "wait_seconds_by_reason").unwrap();
+    let waits: serde_json::Value = serde_json::from_str(&waits).unwrap();
+    assert!(waits["manually held"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
+fn caller_sigkill_before_and_after_admission() {
+    let mut instance = Instance::new();
+    instance.start();
+    success(instance.hr(&["hold"]));
+    let mut waiting = instance.run_command("exit 99").spawn().unwrap();
+    eventually(|| instance.field("1", "wait_reason").as_deref() == Some("manually held"));
+    waiting.kill().unwrap();
+    waiting.wait().unwrap();
+    assert_eq!(instance.wait("1").status.code(), Some(125));
+    assert_eq!(instance.field("1", "state").as_deref(), Some("canceled"));
+    success(instance.hr(&["resume"]));
+    let mut active = instance.run_command("exec sleep 45").spawn().unwrap();
+    instance.running("2");
+    active.kill().unwrap();
+    active.wait().unwrap();
+    assert_eq!(instance.wait("2").status.code(), Some(125));
+}
+
+#[test]
+fn blocking_caller_reattaches_while_waiting_and_running() {
+    let mut instance = Instance::new();
+    instance.start();
+    success(instance.hr(&["hold"]));
+    let release = instance.root.join("release");
+    let caller = instance
+        .run_command(&format!(
+            "echo before; while ! test -e '{}'; do sleep .05; done; echo after; exit 7",
+            release.display(),
+        ))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    eventually(|| instance.field("1", "wait_reason").as_deref() == Some("manually held"));
+    instance.stop();
+    instance.start();
+    success(instance.hr(&["resume"]));
+    instance.running("1");
+    instance.stop();
+    instance.start();
+    fs::write(release, "").unwrap();
+    let output = caller.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, b"before\nafter\n");
+}
+
+#[test]
+fn unread_blocking_pipe_does_not_delay_admission() {
+    let mut instance = Instance::new();
+    instance.start();
+    let mut caller = instance
+        .run_command("exec yes")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    instance.running("1");
+    let next = instance.submit("exit 7");
+    let result = instance.wait(&next);
+    caller.kill().unwrap();
+    caller.wait().unwrap();
+    assert_eq!(result.status.code(), Some(7));
+    assert_eq!(instance.wait("1").status.code(), Some(125));
+}
+
+#[test]
+fn caller_signals_return_shell_codes() {
+    let mut instance = Instance::new();
+    instance.start();
+    success(instance.hr(&["hold"]));
+    for (index, signal) in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
+        .into_iter()
+        .enumerate()
+    {
+        let mut caller = instance.run_command("exit 99").spawn().unwrap();
+        let id = (index + 1).to_string();
+        eventually(|| instance.field(&id, "wait_reason").as_deref() == Some("manually held"));
+        // SAFETY: the PID belongs to the live test child, and signal is a valid signal number.
+        assert_eq!(unsafe { libc::kill(caller.id() as i32, signal) }, 0);
+        assert_eq!(caller.wait().unwrap().code(), Some(128 + signal));
+        assert_eq!(instance.wait(&id).status.code(), Some(125));
+    }
+}
+
+#[test]
+fn restart_stops_job_whose_caller_died_with_daemon_down() {
+    let mut instance = Instance::new();
+    instance.start();
+    let mut caller = instance.run_command("exec sleep 45").spawn().unwrap();
+    instance.running("1");
+    instance.stop();
+    caller.kill().unwrap();
+    instance.start();
+    assert_eq!(instance.wait("1").status.code(), Some(125));
+    caller.wait().unwrap();
+}
+
+#[test]
+fn quiet_run_reports_activity_disturbance() {
+    let mut instance = Instance::new();
+    instance.start();
+    let release = instance.root.join("release");
+    let caller = instance
+        .command()
+        .args([
+            "run",
+            "--quiet",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!(
+                "while ! test -e '{}'; do sleep .05; done",
+                release.display()
+            ),
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    instance.running("1");
+    success(instance.hr(&["hold"]));
+    fs::write(release, "").unwrap();
+    let output = caller.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(75));
+    assert_eq!(
+        output.stderr,
+        b"Headroom: foreground activity during timing; sample disturbed.\n"
+    );
+}
+
+#[test]
+fn shim_applies_rule_and_keeps_environment_out_of_unit_properties() {
+    let mut instance = Instance::new();
+    let config = instance.root.join("config");
+    let mut settings = fs::read_to_string(config.join("config.toml")).unwrap();
+    settings.push_str("memory_high_factor = 2\n");
+    fs::write(config.join("config.toml"), settings).unwrap();
+    fs::write(
+        config.join("heavy.toml"),
+        r#"
+[[command]]
+match = ["sh", "-c"]
+when_env = { HRTEST_SHIM = "selected" }
+memory = 0.125
+pin_cpu = "auto"
+"#,
+    )
+    .unwrap();
+    let direct = instance
+        .command()
+        .args(["_shim", "sh", "-c", "echo direct"])
+        .env_remove("HRTEST_SHIM")
+        .output()
+        .unwrap();
+    assert_eq!(success(direct), "direct\n");
+    instance.start();
+    let release = instance.root.join("release");
+    let caller = instance
+        .command()
+        .args([
+            "_shim",
+            "sh",
+            "-c",
+            &format!(
+                "while ! test -e '{}'; do sleep .05; done; printf '%s%s' \"$HRTEST_PRIVATE\" \"$HRTEST_RAW\"; exit 7",
+                release.display()
+            ),
+        ])
+        .env("HRTEST_SHIM", "selected")
+        .env("HRTEST_PRIVATE", "shim-test-private-value")
+        .env("HRTEST_RAW", OsString::from_vec(vec![0xff]))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    instance.running("1");
+    assert_eq!(instance.field("1", "memory_gib").as_deref(), Some("0.125"));
+    let cpu = instance.field("1", "pin_cpu").unwrap();
+    let properties = success(systemctl(&["show", &instance.unit("1")]).unwrap());
+    assert!(properties.contains(&format!("CPUAffinity={cpu}\n")));
+    assert!(properties.contains("MemoryHigh=268435456\n"));
+    assert!(!properties.contains("shim-test-private-value"));
+    fs::write(release, "").unwrap();
+    let output = caller.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, b"shim-test-private-value\xff");
+}
+
+#[test]
+fn restart_expires_a_live_callers_reattachment_grace_period() {
+    let mut instance = Instance::new();
+    instance.start();
+    success(instance.hr(&["hold"]));
+    let mut caller = instance.run_command("exit 99").spawn().unwrap();
+    eventually(|| instance.field("1", "wait_reason").as_deref() == Some("manually held"));
+    // SAFETY: this test owns the caller child for both signals.
+    assert_eq!(unsafe { libc::kill(caller.id() as i32, libc::SIGSTOP) }, 0);
+    instance.stop();
+    instance.start();
+    let waited = instance.hr(&["wait", "--timeout", "15", "1"]);
+    // Resume before asserting so a failure cannot leave a stopped client behind.
+    assert_eq!(unsafe { libc::kill(caller.id() as i32, libc::SIGCONT) }, 0);
+    assert_eq!(waited.status.code(), Some(125));
+    assert_eq!(caller.wait().unwrap().code(), Some(125));
+    assert_eq!(instance.field("1", "state").as_deref(), Some("canceled"));
+}
+
+#[test]
+fn admission_error_reaches_blocking_client_and_status() {
+    let mut instance = Instance::new();
+    instance.start();
+    let output = instance.hr(&["run", "--pin-cpu", "8191", "--", "/bin/true"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("outside the service affinity mask"));
+    assert!(success(instance.hr(&["status", "1"])).contains("outside the service affinity mask"));
+}
+
+#[test]
+fn desktop_reserve_reloads_and_keeps_last_valid_setting() {
+    let mut instance = Instance::new();
+    let config = instance.root.join("config/config.toml");
+    let initial = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        initial.replace(
+            "desktop_reserve_gib = 0.05",
+            "desktop_reserve_gib = 10000000",
+        ),
+    )
+    .unwrap();
+    instance.start();
+    let id = instance.submit("exit 7");
+    eventually(|| instance.field(&id, "wait_category").as_deref() == Some("host_memory"));
+    assert!(
+        instance
+            .field(&id, "max_memory_shortfall_gib")
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            > 0.0
+    );
+    fs::write(&config, "desktop_reserve_gib = [").unwrap();
+    assert_eq!(
+        instance
+            .hr(&["wait", "--timeout", "1.2", &id])
+            .status
+            .code(),
+        Some(124)
+    );
+    assert_eq!(
+        instance.field(&id, "wait_category").as_deref(),
+        Some("host_memory")
+    );
+    fs::write(&config, initial).unwrap();
+    assert_eq!(instance.wait(&id).status.code(), Some(7));
+    let waits: serde_json::Value =
+        serde_json::from_str(&instance.field(&id, "wait_seconds_by_reason").unwrap()).unwrap();
+    assert!(waits["host_memory"].as_f64().unwrap() >= 1.2);
+}
