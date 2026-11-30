@@ -456,6 +456,39 @@ class ClientTests(HistoryTestCase):
         self.assertEqual([t["id"] for t in shown], ["5", "6", "7", "8", "9", "10"])
         self.assertEqual(hidden, 5)
 
+    def test_status_fits_failed_and_waiting_jobs_on_one_row_each(self):
+        running = task("1", "Running")
+        waiting = task("2", "Running")
+        failed = task("3", "Done", {"Failed": 1})
+        running["envs"]["HEADROOM_TOKEN"] = "running"
+        waiting["envs"]["HEADROOM_TOKEN"] = "waiting"
+        failed["command"] = "first\nsecond"
+        reason = "4.5 GiB available; 6.7 GiB needed including desktop reserve"
+        jobs = {"running": dict(entry(1, admitted=True), pid=123, changed=time.time(), reason="running"),
+                "waiting": dict(entry(2), reason=reason)}
+        frame = hr.TerminalFrame()
+        with (hr.redirect_stdout(frame), patch.dict(hr.os.environ, {"NO_COLOR": "1", "COLUMNS": "80"}),
+              patch.object(hr, "ledger", return_value=jobs),
+              patch.object(hr, "hold_reason", return_value=""),
+              patch.object(hr.user_work, "reserved", return_value=None),
+              patch.object(hr, "host_memory", return_value={"MemTotal": 16 * hr.GIB, "MemAvailable": 4 * hr.GIB}),
+              patch.object(hr, "own_cgroup", return_value=Path("/headroom.service")),
+              patch.object(hr, "cgroup_processes", return_value=({}, {})),
+              patch.object(hr, "cgroup_used", return_value=2 * hr.GIB),
+              patch.object(hr, "process_tree_rss", return_value=2 * hr.GIB),
+              patch.object(hr, "task_request", side_effect=[
+                  hr.SimpleNamespace(memory=4, command=["build"], quiet=False), None, None])):
+            hr.status([running, waiting, failed])
+        lines = frame.getvalue().splitlines()
+        self.assertEqual(len(lines), 8)
+        self.assertIn("12.0 used / 4.0 available GiB", lines[1])
+        self.assertIn("2.0 allocated / 4 committed GiB", lines[2])
+        self.assertIn("2.0/4[###...]", lines[5])
+        self.assertIn("4.5/6.7 GiB avail/need", lines[6])
+        self.assertIn("Failed (1)", lines[7])
+        self.assertIn(r"first\nsecond", lines[7])
+        self.assertTrue(all(len(line) <= 80 for line in lines))
+
 
 RULES = [{"match": ["uv", "run", "mojo", "build"]},
          {"match": ["uv", "run", "*run_tests.py"], "memory": 6},

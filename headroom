@@ -242,8 +242,8 @@ def foreground(cmd):
         return subprocess.run(cmd, pass_fds=(f.fileno(),)).returncode
 
 
-def own_cgroup():
-    rel = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
+def own_cgroup(pid="self"):
+    rel = next(line[3:] for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines()
                if line.startswith("0::"))
     return Path("/sys/fs/cgroup") / rel.lstrip("/")
 
@@ -251,6 +251,12 @@ def own_cgroup():
 def cgroup_used(group):
     stats = dict(line.split() for line in (group / "memory.stat").read_text().splitlines())
     return max(0, int((group / "memory.current").read_text()) - int(stats["inactive_file"]))
+
+
+def host_memory():
+    return {fields[0].rstrip(":"): int(fields[1]) * 1024
+            for line in Path("/proc/meminfo").read_text().splitlines()
+            if (fields := line.split()) and fields[0] in ("MemTotal:", "MemAvailable:")}
 
 
 class WaitReason(str):
@@ -265,9 +271,7 @@ def memory_reason(cfg, need, cgroup, extra_host_gib=0, committed_gib=0):
     """committed_gib: estimates of already admitted jobs. The part they have not
     allocated yet is not visible in MemAvailable or memory.current, so count it here."""
     unspent = max(0, committed_gib * GIB - cgroup_used(cgroup))
-    available = next(int(line.split()[1]) * 1024 / GIB
-                     for line in Path("/proc/meminfo").read_text().splitlines()
-                     if line.startswith("MemAvailable:"))
+    available = host_memory()["MemAvailable"] / GIB
     required = need + cfg["desktop_reserve_gib"] + extra_host_gib + unspent / GIB
     if available < required:
         return WaitReason(f"{available:.1f} GiB available; {required:.1f} GiB needed including desktop reserve",
@@ -440,12 +444,11 @@ class HostUsage:
             self.counts = self.backlog.counts()
 
 
-def tree_rss_bytes(cg, root_pid):
-    """Sum RSS of the live command and its descendants in the worker's cgroup."""
+def cgroup_processes(cg):
     try:
         pids = (cg / "cgroup.procs").read_text().split()
     except OSError:
-        return None
+        return {}, {}
     children = {}
     pages = {}
     for pid in set(map(int, pids)):
@@ -456,6 +459,11 @@ def tree_rss_bytes(cg, root_pid):
             continue
         children.setdefault(parent, []).append(pid)
         pages[pid] = rss
+    return children, pages
+
+
+def process_tree_rss(processes, root_pid):
+    children, pages = processes
     if root_pid not in pages:
         return None
     pending = [root_pid]
@@ -465,6 +473,11 @@ def tree_rss_bytes(cg, root_pid):
         total += pages[pid]
         pending.extend(children.get(pid, ()))
     return total * os.sysconf("SC_PAGE_SIZE")
+
+
+def tree_rss_bytes(cg, root_pid):
+    """Sum RSS of the live command and its descendants in the worker's cgroup."""
+    return process_tree_rss(cgroup_processes(cg), root_pid)
 
 
 def throttle_count(cg):
@@ -1020,16 +1033,50 @@ def result_code(task):
     return 1
 
 
+def memory_bar(used, total, width, color="36", remainder="90"):
+    filled = round(width * min(used / total, 1)) if total > 0 else 0
+    return ("[" + (styled("#" * filled, color) if filled else "")
+            + (styled("." * (width - filled), remainder) if filled < width else "") + "]")
+
+
+def show_host_memory():
+    try:
+        memory = host_memory()
+        total = memory["MemTotal"]
+        available = memory["MemAvailable"]
+    except (OSError, KeyError, ValueError):
+        return
+    used = max(0, total - available)
+    print(f"RAM {memory_bar(used, total, 20, '34', '32')}  "
+          f"{used / GIB:.1f} used / {available / GIB:.1f} available GiB")
+
+
 def status(tasks, single=False):
     now = datetime.now().astimezone()
     jobs = ledger()
     admitted = [e for e in jobs.values() if e["admitted"]]
+    processes = ({}, {})
+    allocated = None
+    if admitted:
+        try:
+            group = own_cgroup(admitted[0]["pid"])
+            if group.name == "headroom.service":
+                processes = cgroup_processes(group)
+                allocated = cgroup_used(group)
+        except (OSError, StopIteration, KeyError, ValueError):
+            pass
     if not single:
         waiting = sum(task_state(t) == "Running" and
                       jobs.get(t["envs"].get("HEADROOM_TOKEN"), {}).get("admitted") is False for t in tasks)
         queued = sum(task_state(t) == "Queued" for t in tasks)
         print(styled(f"{len(admitted)} executing   {waiting} waiting for admission   {queued} queued", "1"))
-    print(f"Admission: {hold_reason() or 'open'}   |   {sum(e['memory'] for e in admitted):g} GiB committed")
+    show_host_memory()
+    committed = sum(e["memory"] for e in admitted)
+    if allocated is not None:
+        bar = memory_bar(allocated, committed * GIB, 20, "33" if allocated > committed * GIB else "36")
+        print(f"Jobs {bar}  {allocated / GIB:.1f} allocated / {committed:g} committed GiB")
+    admission = f"Admission: {hold_reason() or 'open'}"
+    print(f"{admission}   |   {committed:g} GiB committed" if allocated is None else admission)
     reservation = user_work.reserved(CONTROL)
     if reservation is not None:
         names = ", ".join(reservation.get("names", [])) or "awaiting process sample"
@@ -1058,8 +1105,6 @@ def status(tasks, single=False):
                 note += f" #{quiet_jobs[0][1]}"
             started = datetime.fromtimestamp(job["changed"]).astimezone() if job["admitted"] else now
             wait = started - created
-        if state == "Done":
-            note = f"exit {result_code(task)}"
         duration = ""
         if start:
             elapsed = (datetime.fromisoformat(end) if end else now) - datetime.fromisoformat(start)
@@ -1071,24 +1116,58 @@ def status(tasks, single=False):
         if state == "Running":
             badge = ("Executing" if job["admitted"] else "Waiting") if job else "Starting"
         if state == "Done":
-            badge = "Done" if result_code(task) == 0 else "Failed"
+            code = result_code(task)
+            badge = "Done" if code == 0 else "Failed"
         if badge == "Executing":
             note = f"pinned to CPU {job['pin_cpu']}" if job.get("pin_cpu") is not None else ""
         order = {"Executing": 0, "Waiting": 1, "Starting": 2, "Queued": 3, "Done": 5, "Failed": 5}
         color = {"Executing": "32", "Waiting": "33", "Queued": "36", "Failed": "31"}.get(badge, "39")
-        budget = f"{req.memory:g} GiB" if req else ""
+        rss = process_tree_rss(processes, job["pid"]) if badge == "Executing" else None
+        memory = f"{req.memory:g}" if req else ""
+        bar = ""
+        if rss is not None and req:
+            memory = f"{rss / GIB:.1f}/{memory}"
+            bar = memory_bar(rss, req.memory * GIB, 6, "33" if rss > req.memory * GIB else "36")
         mode = "quiet" if req and req.quiet else ""
         wait_text = f"{int(wait.total_seconds())}s"
-        prefix = f"#{task['id']:<5} {badge:<10} {budget:>7}  {wait_text:>6}  {mode:<5}  "
-        line = prefix.replace(badge, styled(badge, color), 1) + (command if single else brief_command(command, len(prefix)))
-        if note and (state != "Done" or badge == "Failed"):
-            line += "\n       " + styled(note, color)
+        state_text = f"Failed ({code})" if badge == "Failed" else badge
+        rows.append((order.get(badge, 4), int(task["id"]), state_text, color,
+                     memory, bar, wait_text, mode, note, command, duration, task["path"], label))
+    if not rows:
+        return
+    state_width = max(9, max(len(row[2]) for row in rows))
+    bar_width = 8 if any(row[5] for row in rows) else 0
+    memory_header = "RSS/REQ GiB" if bar_width else "REQ GiB"
+    memory_width = max(len(memory_header), max(len(row[4]) for row in rows))
+    id_width = max(6, max(len(str(row[1])) + 1 for row in rows))
+    wait_width = max(6, max(len(row[6]) for row in rows))
+    columns = shutil.get_terminal_size().columns if sys.stdout.isatty() else None
+    print(styled(f"{'ID':<{id_width}} {'STATE':<{state_width}} {memory_header:>{memory_width}}"
+                 + " " * bar_width + f"  {'WAIT':>{wait_width}}  {'MODE':<5}  COMMAND / DETAILS", "1"))
+    for _, task_id, state_text, color, memory, bar, wait_text, mode, note, command, duration, path, label in sorted(rows):
+        left = f"#{task_id:<{id_width - 1}} {state_text:<{state_width}} {memory:>{memory_width}}"
+        right = f"  {wait_text:>{wait_width}}  {mode:<5}  "
+        prefix = left.replace(state_text, styled(state_text, color), 1) + (bar or " " * bar_width) + right
         if single:
-            line += f"\n       wait={int(wait.total_seconds())}s{duration}  {task['path']}\n       {label}"
-        rows.append((order.get(badge, 4), int(task["id"]), line))
-    if rows:
-        print(styled("ID     STATE          REQUEST    WAIT  MODE   COMMAND", "1"))
-    for _, _, line in sorted(rows):
+            line = prefix + command
+            if note:
+                line += "\n       " + styled(note, color)
+            line += f"\n       wait={wait_text}{duration}  {path}\n       {label}"
+        else:
+            if columns is not None:
+                width = max(1, columns - len(left) - bar_width - len(right))
+                if len(note) > width:
+                    available, sep, needed = note.partition(" GiB available; ")
+                    if sep and needed.endswith(" GiB needed including desktop reserve"):
+                        needed = needed.removesuffix(" GiB needed including desktop reserve")
+                        note = f"{available}/{needed} GiB avail/need"
+                if note and len(note) + 3 >= width:
+                    command = ""
+            details = f"{note} | {command}" if note and command else note or command
+            details = "\\n".join(details.splitlines()).replace("\t", "\\t")
+            if columns is not None and len(details) > width:
+                details = details[:width - 1] + "…"
+            line = prefix + details
         print(line)
 
 
