@@ -1,10 +1,10 @@
 # Headroom
 
-Headroom lets subagents build and test between benchmark runs. Subagents use their usual commands. A shell shim queues the ones you select and handles the wait for them. If the queue is busy, the command just takes longer to return. Agents get the usual output and exit code without polling, managing locks, or sending messages to coordinate.
+Headroom is a job queue for coding agents that share a machine. It schedules their builds, tests, and benchmarks so they don't fight over CPU and RAM.
 
-A quiet benchmark waits for the machine to settle before it runs, reducing variation in timings. Queued builds and tests resume afterward. You can also pin a benchmark to one logical CPU.
+Agents keep running their normal commands. A shell shim intercepts the ones you list and queues them. When the machine is busy, the command just takes longer to return, with the same output and exit code. Agents don't need to poll, take locks, or coordinate with each other.
 
-Headroom also leaves RAM for desktop apps and other processes, so agent jobs are less likely to push the machine out of memory.
+A quiet benchmark waits for the machine to settle and holds queued jobs until it finishes, so its timings stay consistent. It can also be pinned to one logical CPU. Headroom keeps RAM free for your desktop and other apps, so agent jobs are less likely to run the machine out of memory.
 
 ## Install
 
@@ -23,6 +23,29 @@ hr --quiet -- ./benchmark  # Queue a benchmark for a quiet machine
 hr status --live           # Watch jobs run and see why others are waiting
 hr user -- blender         # Leave room for Blender until it exits
 ```
+
+![Example hr status output](docs/status.svg)
+
+<details>
+<summary>As text</summary>
+
+```text
+3 executing   2 waiting for admission   1 queued
+RAM [################....]  25.1 used / 6.9 available GiB
+Jobs [###############.....]  9.8 allocated / 13 committed GiB
+Admission: open
+ID     STATE      RSS/REQ GiB            WAIT  MODE   COMMAND / DETAILS
+#412   Executing        4.5/6[####..]      0s         cargo test --workspace
+#416   Executing        2.1/3[####..]      2s         cargo clippy --all-targets
+#417   Executing        3.2/4[#####.]      0s         pytest -n 4 tests/
+#413   Waiting              4             12s  quiet  waiting for quiet CPU window | ./bench.sh --repeat 5
+#414   Waiting              8              9s         waiting for 8 GiB under host | cargo build --release
+#418   Queued               2              3s         npm run lint
+#410   Done                 3              0s         cargo check
+#411   Failed (1)           2              0s         pytest tests/unit
+```
+
+</details>
 
 [Commands and configuration](docs/reference.md) · [Queue diagnostics](docs/reference.md#operations)
 
