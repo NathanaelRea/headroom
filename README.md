@@ -24,21 +24,28 @@ hr status --live           # Watch jobs run and see why others are waiting
 hr user -- blender         # Leave room for Blender until it exits
 ```
 
-Example `hr status`:
+![Example hr status output](docs/status.svg)
+
+<details>
+<summary>As text</summary>
 
 ```text
-1 executing   2 waiting for admission   1 queued
-RAM [##############......]  22.6 used / 8.9 available GiB
-Jobs [###############.....]  4.5 allocated / 6 committed GiB
+3 executing   2 waiting for admission   1 queued
+RAM [################....]  25.1 used / 6.9 available GiB
+Jobs [###############.....]  9.8 allocated / 13 committed GiB
 Admission: open
-ID    STATE      RSS/REQ GiB          WAIT  MODE   COMMAND / DETAILS
-#412  Executing      4.5/6[#####.]     0s         cargo test --workspace
-#413  Waiting            4           12s  quiet  waiting for quiet CPU window | ./bench.sh --repeat 5
-#414  Waiting            8            9s         waiting for 8 GiB under host | cargo build --release
-#415  Queued             2            3s         npm run lint
-#410  Done               3            0s         cargo check
-#411  Failed (1)         2            0s         pytest tests/
+ID     STATE      RSS/REQ GiB            WAIT  MODE   COMMAND / DETAILS
+#412   Executing        4.5/6[####..]      0s         cargo test --workspace
+#416   Executing        2.1/3[####..]      2s         cargo clippy --all-targets
+#417   Executing        3.2/4[#####.]      0s         pytest -n 4 tests/
+#413   Waiting              4             12s  quiet  waiting for quiet CPU window | ./bench.sh --repeat 5
+#414   Waiting              8              9s         waiting for 8 GiB under host | cargo build --release
+#418   Queued               2              3s         npm run lint
+#410   Done                 3              0s         cargo check
+#411   Failed (1)           2              0s         pytest tests/unit
 ```
+
+</details>
 
 [Commands and configuration](docs/reference.md) · [Queue diagnostics](docs/reference.md#operations)
 
