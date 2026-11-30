@@ -1,0 +1,283 @@
+use crate::{exec::ResultRecord, paths::Paths, proto::Submission};
+use rusqlite::{Connection, OpenFlags, params};
+use serde::Serialize;
+use std::{error::Error, fs, path::Path};
+pub type Fallible<T> = Result<T, Box<dyn Error>>;
+
+#[derive(Clone, Serialize)]
+pub struct Job {
+    pub id: i64,
+    pub state: String,
+    pub cwd: String,
+    pub memory_gib: f64,
+    pub pin_cpu: Option<u32>,
+    pub label: String,
+    pub exit_code: Option<i32>,
+    pub log_path: String,
+    pub blocking: bool,
+    pub quiet: bool,
+    pub client_pid: Option<u32>,
+    pub client_start: Option<i64>,
+    pub wait_reason: Option<String>,
+    pub wait_category: Option<String>,
+    pub service_result: Option<String>,
+    pub error_message: Option<String>,
+    pub disturbed: bool,
+}
+
+impl Job {
+    pub fn finished(&self) -> bool {
+        matches!(self.state.as_str(), "done" | "canceled" | "interrupted")
+    }
+}
+
+pub fn open(paths: &Paths) -> Fallible<Connection> {
+    let mut db = Connection::open(paths.database())?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    let migration = db.transaction()?;
+    migration
+        .execute_batch("CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY)")?;
+    let version: i64 = migration.query_row(
+        "SELECT coalesce(max(version),0) FROM migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    if version == 0 {
+        migration.execute_batch("
+            CREATE TABLE jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                state TEXT NOT NULL CHECK(state IN ('waiting','launching','running','done','canceled','interrupted')),
+                argv TEXT NOT NULL, cwd TEXT NOT NULL, memory_gib REAL NOT NULL,
+                quiet INTEGER NOT NULL, pin_cpu INTEGER, label TEXT NOT NULL,
+                blocking INTEGER NOT NULL, client_pid INTEGER, client_start INTEGER,
+                submitted REAL NOT NULL, started REAL, finished REAL,
+                exit_code INTEGER, service_result TEXT, wait_reason TEXT, log_path TEXT NOT NULL
+            );
+            CREATE TABLE history (job_id INTEGER PRIMARY KEY REFERENCES jobs(id), record TEXT NOT NULL);
+            INSERT INTO migrations VALUES (1);
+        ")?;
+        if let Some(highest) = pueue_max(&paths.config)? {
+            migration.execute(
+                "INSERT INTO sqlite_sequence(name,seq) VALUES ('jobs',?)",
+                [highest],
+            )?;
+        }
+    }
+    if version < 2 {
+        migration.execute_batch(
+            "
+            ALTER TABLE jobs ADD COLUMN wait_category TEXT;
+            ALTER TABLE jobs ADD COLUMN wait_since REAL;
+            ALTER TABLE jobs ADD COLUMN wait_seconds_by_reason TEXT NOT NULL DEFAULT '{}';
+            ALTER TABLE jobs ADD COLUMN max_memory_shortfall_gib REAL NOT NULL DEFAULT 0;
+            ALTER TABLE jobs ADD COLUMN error_message TEXT;
+            ALTER TABLE jobs ADD COLUMN disturbed INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE jobs ADD COLUMN caller_gone INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE jobs ADD COLUMN activity_generation TEXT;
+            INSERT INTO migrations VALUES (2);
+        ",
+        )?;
+    }
+    if version < 3 {
+        migration.execute_batch("
+            ALTER TABLE jobs ADD COLUMN memory_shortfalls TEXT NOT NULL DEFAULT '{}';
+            ALTER TABLE jobs ADD COLUMN measurement TEXT NOT NULL DEFAULT '{}';
+            ALTER TABLE jobs ADD COLUMN last_wait_reason TEXT;
+            UPDATE jobs SET last_wait_reason=wait_reason,
+                memory_shortfalls=CASE WHEN wait_category IS NOT NULL AND max_memory_shortfall_gib > 0
+                    THEN json_object(wait_category,max_memory_shortfall_gib) ELSE '{}' END;
+            INSERT INTO migrations VALUES (3);
+        ")?;
+    }
+    migration.commit()?;
+    Ok(db)
+}
+
+fn pueue_max(config: &Path) -> Fallible<Option<i64>> {
+    fn read(path: &Path) -> Fallible<Option<serde_json::Value>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+    let Some(config) = read(&config.join("pueue.yml"))? else {
+        return Ok(None);
+    };
+    let Some(directory) = config["shared"]["pueue_directory"].as_str() else {
+        return Ok(None);
+    };
+    let Some(state) = read(&Path::new(directory).join("state.json"))? else {
+        return Ok(None);
+    };
+    Ok(state["tasks"]
+        .as_object()
+        .and_then(|tasks| tasks.keys().filter_map(|id| id.parse().ok()).max()))
+}
+
+pub fn read_only(paths: &Paths) -> Fallible<Connection> {
+    Ok(Connection::open_with_flags(
+        paths.database(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
+pub fn insert(db: &Connection, job: &Submission) -> Fallible<i64> {
+    Ok(db.query_row(
+        "INSERT INTO jobs(state,argv,cwd,memory_gib,quiet,pin_cpu,label,blocking,submitted,log_path)
+         VALUES ('waiting',?,?,?,?,?,?,?,unixepoch('subsec'),'') RETURNING id",
+        params![serde_json::to_string(&job.payload.argv)?,job.cwd,job.memory_gib,job.quiet,job.pin_cpu,job.label,job.blocking],
+        |row| row.get(0),
+    )?)
+}
+
+pub fn jobs(db: &Connection, id: Option<i64>) -> Fallible<Vec<Job>> {
+    select_jobs(db, id, false)
+}
+
+pub fn active(db: &Connection) -> Fallible<Vec<Job>> {
+    select_jobs(db, None, true)
+}
+
+fn select_jobs(db: &Connection, id: Option<i64>, active: bool) -> Fallible<Vec<Job>> {
+    let mut query = db.prepare_cached("SELECT id,state,cwd,pin_cpu,label,exit_code,log_path,memory_gib,blocking,quiet,client_pid,client_start,wait_reason,wait_category,service_result,error_message,disturbed FROM jobs WHERE (?1 IS NULL OR id=?1) AND (NOT ?2 OR state IN ('waiting','launching','running')) ORDER BY id")?;
+    Ok(query
+        .query_map(params![id, active], |row| {
+            Ok(Job {
+                id: row.get(0)?,
+                state: row.get(1)?,
+                cwd: row.get(2)?,
+                pin_cpu: row.get(3)?,
+                label: row.get(4)?,
+                exit_code: row.get(5)?,
+                log_path: row.get(6)?,
+                memory_gib: row.get(7)?,
+                blocking: row.get(8)?,
+                quiet: row.get(9)?,
+                client_pid: row.get(10)?,
+                client_start: row.get(11)?,
+                wait_reason: row.get(12)?,
+                wait_category: row.get(13)?,
+                service_result: row.get(14)?,
+                error_message: row.get(15)?,
+                disturbed: row.get(16)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+pub fn job(db: &Connection, id: i64) -> Fallible<Option<Job>> {
+    Ok(jobs(db, Some(id))?.pop())
+}
+
+pub fn finish(
+    db: &mut Connection,
+    id: i64,
+    state: &str,
+    outcome: &str,
+    code: i32,
+    record: Option<&ResultRecord>,
+) -> Fallible<()> {
+    let tx = db.transaction()?;
+    wait_reason(&tx, id, None)?;
+    let result = record.map(|record| record.service_result.as_str());
+    let updated = tx.execute(
+        "UPDATE jobs SET state=?,exit_code=?,service_result=?,finished=unixepoch('subsec')
+        WHERE id=? AND state IN ('waiting','launching','running')",
+        params![state, code, result, id],
+    )?;
+    if updated != 0 {
+        let raw: String = tx.query_row(
+            "SELECT json_object('id',id,'token',CAST(id AS TEXT),'command',json(argv),
+                'quiet',json(CASE WHEN quiet THEN 'true' ELSE 'false' END),
+                'memory_gib',memory_gib,'submitted',submitted,'started',started,
+                'wait_seconds',max(0,coalesce(started,finished)-submitted),
+                'wait_seconds_by_reason',json(wait_seconds_by_reason),
+                'max_memory_shortfall_gib',json(memory_shortfalls),'exit_code',exit_code)
+             FROM jobs WHERE id=?",
+            [id],
+            |row| row.get(0),
+        )?;
+        let mut history: serde_json::Value = serde_json::from_str(&raw)?;
+        if state == "canceled" {
+            history["exit_code"] = serde_json::Value::Null;
+            history["canceled_at"] = tx
+                .query_row("SELECT finished FROM jobs WHERE id=?", [id], |row| {
+                    row.get::<_, f64>(0)
+                })?
+                .into();
+        }
+        if let Some(record) = record {
+            let (pin, elapsed, last_reason, measured): (Option<u32>, f64, Option<String>, String) =
+                tx.query_row(
+                    "SELECT pin_cpu,max(0,?2-coalesce(started,?2)),last_wait_reason,measurement
+                     FROM jobs WHERE id=?1",
+                    params![id, record.finished.unwrap_or_else(crate::host::wall_time)],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+            let measured: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&measured)?;
+            let job_cpus = record
+                .job_cpu_seconds
+                .filter(|_| elapsed > 0.0)
+                .map(|cpu| cpu / elapsed);
+            // SAFETY: sysconf takes only this selector.
+            let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+            let metrics = serde_json::json!({
+                "quiet_diagnostics": null, "pin_cpu": pin, "cpu_max_at_start": null,
+                "last_wait_reason": last_reason, "prelaunch_host_pct": null,
+                "service_throttled_periods": null, "mean_rss_bytes": null, "rss_samples": 0,
+                "peak_rss_bytes": record.peak_rss_bytes, "max_process_rss_bytes": null,
+                "sampled_tree_peak_rss_bytes": null, "run_seconds": elapsed,
+                "admission_seconds": history["wait_seconds"],
+                "opening_host_pct": null, "host_pct": null, "time_under_50_pct": null,
+                "low_queue_known_seconds": 0.0, "low_host_seconds": 0.0,
+                "low_with_slot_queue_seconds": 0.0, "low_with_admission_wait_seconds": 0.0,
+                "low_with_backlog_seconds": 0.0, "backlog_pct_of_low": null,
+                "job_host_cpu_pct": job_cpus.filter(|_| cpus > 0).map(|load| load * 100.0 / cpus as f64),
+                "job_cpu_seconds": record.job_cpu_seconds, "job_cpus": job_cpus,
+                "service_result": record.service_result,
+            });
+            let fields = history.as_object_mut().unwrap();
+            fields.extend(metrics.as_object().unwrap().clone());
+            fields.extend(measured);
+        } else {
+            history["outcome"] = outcome.into();
+        }
+        tx.execute(
+            "INSERT INTO history VALUES (?,?)",
+            params![id, history.to_string()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn wait_reason(
+    db: &Connection,
+    id: i64,
+    reason: Option<&crate::admission::WaitReason>,
+) -> Fallible<()> {
+    let category = reason.map(|reason| reason.category.as_str());
+    let message = reason.map(|reason| reason.message.as_str());
+    let shortfall = reason.and_then(|reason| reason.shortfall_gib);
+    db.execute(
+        "UPDATE jobs SET wait_seconds_by_reason=CASE
+            WHEN wait_category IS NOT NULL AND wait_category IS NOT ?2 THEN
+                json_set(wait_seconds_by_reason, '$.' || json_quote(wait_category),
+                    coalesce(json_extract(wait_seconds_by_reason, '$.' || json_quote(wait_category)), 0)
+                    + max(0, unixepoch('subsec') - wait_since))
+            ELSE wait_seconds_by_reason END,
+            wait_since=CASE WHEN ?2 IS NULL THEN NULL WHEN wait_category IS NOT ?2
+                THEN unixepoch('subsec') ELSE wait_since END,
+            wait_category=?2,wait_reason=?3,last_wait_reason=coalesce(?3,last_wait_reason),
+            max_memory_shortfall_gib=max(max_memory_shortfall_gib,coalesce(?4,0)),
+            memory_shortfalls=CASE WHEN ?4 IS NOT NULL THEN
+                json_set(memory_shortfalls, '$.' || json_quote(?2),
+                    max(coalesce(json_extract(memory_shortfalls, '$.' || json_quote(?2)),0),?4))
+                ELSE memory_shortfalls END
+         WHERE id=?1 AND (wait_category IS NOT ?2 OR wait_reason IS NOT ?3 OR coalesce(json_extract(memory_shortfalls, '$.' || json_quote(?2)), -1) < ?4)",
+        params![id, category, message, shortfall],
+    )?;
+    Ok(())
+}

@@ -4,7 +4,12 @@
 # transparently. Everything else, and every non-agent shell, runs the real program.
 name=${0##*/}
 if [ "${HEADROOM_ACTIVE:-}" != 1 ] && { [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || [ -n "${T3CODE_THREAD_ID:-}" ]; }; then
-    exec /usr/bin/python3 "$(dirname -- "$(readlink -f -- "$0")")/../headroom" _shim "$name" "$@"
+    repo=$(dirname -- "$(readlink -f -- "$0")")/..
+    backend=${HEADROOM_BACKEND:-}
+    if [ "$backend" = rust ] || { [ -z "$backend" ] && [ -f "$repo/.headroom-rust" ]; }; then
+        exec "${HEADROOM_RUST_BIN:-$repo/target/release/hr}" _shim "$name" "$@"
+    fi
+    exec /usr/bin/python3 "$repo/headroom" _shim "$name" "$@"
 fi
 IFS=:
 for dir in $PATH; do

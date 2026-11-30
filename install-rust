@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+repo=$(pwd -P)
+conf="$HOME/.config/headroom"
+state="$HOME/.local/state/headroom"
+bin="$HOME/.local/bin"
+units="$HOME/.config/systemd/user"
+export CARGO_TARGET_DIR="$repo/target"
+hr="$CARGO_TARGET_DIR/release/hr"
+unset HEADROOM_INSTANCE HEADROOM_CONFIG_DIR HEADROOM_STATE_DIR HEADROOM_RUNTIME_DIR HEADROOM_SHIM_PATH
+umask 077
+
+force=false
+case "${1-}" in
+    --force) force=true ;;
+    '') ;;
+    *) echo "usage: install-rust [--force]" >&2; exit 1 ;;
+esac
+if (( $# > 1 )); then
+    echo "usage: install-rust [--force]" >&2
+    exit 1
+fi
+
+check_pueue() {
+    local exec_start active source config
+    exec_start=$(systemctl --user show -p ExecStart --value headroom.service)
+    active=$(systemctl --user show -p ActiveState --value headroom.service)
+    [[ "$exec_start" != *"_daemon"* ]] || return 0
+    [[ "$exec_start" == *pueued* || -f "$conf/pueue.yml" ]] || return 0
+    if "$force"; then return 0; fi
+    source=disk
+    if [[ "$exec_start" == *pueued* && "$active" != inactive && "$active" != failed ]]; then
+        source=live
+    fi
+    config="$conf/pueue.yml"
+    if ! python3 - "$source" "$config" "$state/state.json" "$HOME/.local/lib/headroom/bin/pueue" <<'PYTHON'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+source, config, saved, pueue = sys.argv[1:]
+try:
+    if source == "live":
+        data = json.loads(subprocess.check_output([pueue, "-c", config, "status", "--json"]))
+    else:
+        path = Path(saved)
+        if Path(config).exists():
+            shared = json.loads(Path(config).read_text())["shared"]
+            path = Path(shared["pueue_directory"]) / "state.json"
+        if not path.exists():
+            sys.exit(0)
+        data = json.loads(path.read_text())
+    active = [key for key, task in data["tasks"].items()
+              if "Done" not in ([task["status"]] if isinstance(task["status"], str) else task["status"])]
+    if active:
+        sys.exit("Pueue has unfinished tasks: " + ", ".join(active))
+except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+    sys.exit(f"Could not verify that Pueue is drained: {error}")
+PYTHON
+    then
+        echo "Drain Pueue before running install-rust, or pass --force to proceed." >&2
+        exit 1
+    fi
+}
+
+check_pueue
+cargo build --release
+
+# Replace only entry points owned by this checkout.
+check_link() {
+    local dest=$1 candidate
+    shift
+    if [[ ! -e "$dest" && ! -L "$dest" ]]; then return 0; fi
+    for candidate; do
+        if [[ -L "$dest" && "$(readlink -f -- "$dest")" == "$candidate" ]]; then return 0; fi
+    done
+    echo "Already exists: $dest" >&2
+    exit 1
+}
+for name in hr headroom; do check_link "$bin/$name" "$repo/headroom" "$hr"; done
+for unit in headroom.service headroom.socket background-headroom.slice headroom-watch.service headroom-watch.path; do
+    check_link "$units/$unit" "$repo/$unit" "$repo/systemd/$unit"
+done
+check_link "$units/headroom-timeline.service" "$repo/headroom-timeline.service"
+
+mkdir -p "$conf" "$state" "$bin" "$units"
+if [[ ! -e "$conf/config.toml" ]]; then cp config.example.toml "$conf/config.toml"; fi
+if [[ ! -e "$conf/heavy.toml" ]]; then cp heavy.example.toml "$conf/heavy.toml"; fi
+check_pueue
+for unit in headroom-watch.path headroom-timeline.service headroom.service; do
+    if [[ -L "$units/$unit" ]]; then systemctl --user disable --now "$unit"; fi
+done
+if [[ "$(systemctl --user show -p LoadState --value headroom-watch.service)" != not-found ]]; then
+    systemctl --user stop headroom-watch.service
+fi
+"$hr" _import-legacy
+for name in hr headroom; do ln -sfn -- "$hr" "$bin/$name"; done
+for unit in headroom.service headroom.socket background-headroom.slice headroom-watch.service headroom-watch.path; do
+    ln -sfn -- "$repo/systemd/$unit" "$units/$unit"
+done
+rm -f -- "$units/headroom-timeline.service"
+systemctl --user daemon-reload
+systemctl --user enable --now headroom.socket headroom-watch.path
+"$hr" shims
+touch "$repo/.headroom-rust"
