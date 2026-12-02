@@ -39,5 +39,6 @@ for unit in "${unit_names[@]}"; do
     [[ -L "$units/$unit" ]] || ln -sT -- "$repo/systemd/$unit" "$units/$unit"
 done
 systemctl --user daemon-reload
+systemctl --user try-restart headroom.service
 systemctl --user enable --now headroom.socket headroom-watch.path
 "$hr" shims

@@ -3,9 +3,9 @@ use std::{
     fs, io,
     os::{
         fd::{FromRawFd, OwnedFd},
-        unix::{ffi::OsStringExt, net::UnixStream, process::ExitStatusExt},
+        unix::{ffi::OsStringExt, fs::symlink, net::UnixStream, process::ExitStatusExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
@@ -43,7 +43,11 @@ impl Instance {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(HR);
+        self.command_at(Path::new(HR))
+    }
+
+    fn command_at(&self, binary: &Path) -> Command {
+        let mut command = Command::new(binary);
         command
             .env("XDG_RUNTIME_DIR", &self.root)
             .env("HEADROOM_INSTANCE", &self.name)
@@ -58,11 +62,15 @@ impl Instance {
     }
 
     fn start_with_fault(&mut self, fault: Option<&str>) {
-        let _ = fs::remove_file(self.root.join("run/sock"));
         let mut command = self.command();
         if let Some(point) = fault {
             command.env("HEADROOM_TEST_CRASH_AT", point);
         }
+        self.start_daemon(command);
+    }
+
+    fn start_daemon(&mut self, mut command: Command) {
+        let _ = fs::remove_file(self.root.join("run/sock"));
         self.daemon = Some(command.arg("_daemon").spawn().unwrap());
         eventually(|| UnixStream::connect(self.root.join("run/sock")).is_ok());
     }
@@ -90,6 +98,12 @@ impl Instance {
 
     fn unit(&self, id: &str) -> String {
         format!("hr{}-job-{id}.service", self.name)
+    }
+
+    fn replace_binary(&self, binary: &Path) {
+        let next = self.root.join("hr.next");
+        fs::copy(HR, &next).unwrap();
+        fs::rename(next, binary).unwrap();
     }
 
     fn running(&self, id: &str) {
@@ -212,7 +226,10 @@ fn running_job_survives_daemon_restart() {
         release.display()
     ));
     instance.running(&id);
-    instance.stop();
+    let mut daemon = instance.daemon.take().unwrap();
+    // SAFETY: daemon is still our unreaped child and its PID is valid.
+    assert_eq!(unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) }, 0);
+    assert!(daemon.wait().unwrap().success());
     let unit = instance.unit(&id);
     let pid = success(systemctl(&["show", "-p", "MainPID", "--value", &unit]).unwrap());
     assert_ne!(pid.trim(), "0");
@@ -224,6 +241,65 @@ fn running_job_survives_daemon_restart() {
     );
     fs::write(release, "").unwrap();
     assert_eq!(instance.wait(&id).status.code(), Some(7));
+}
+
+#[test]
+fn replaced_daemon_binary_can_launch_and_record_jobs_until_idle() {
+    let mut instance = Instance::new();
+    let binary = instance.root.join("hr");
+    let installed = instance.root.join("installed-hr");
+    fs::copy(HR, &binary).unwrap();
+    symlink(&binary, &installed).unwrap();
+    instance.start_daemon(instance.command_at(&installed));
+
+    let release = instance.root.join("release");
+    let running = instance.submit(&format!(
+        "while ! test -e '{}'; do sleep .05; done; exit 7",
+        release.display()
+    ));
+    instance.running(&running);
+    let pid = instance.daemon.as_ref().unwrap().id();
+    instance.replace_binary(&binary);
+    assert_eq!(
+        fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+        PathBuf::from(format!("{} (deleted)", binary.display()))
+    );
+
+    let next = instance.submit("exit 9");
+    assert_eq!(instance.wait(&next).status.code(), Some(9));
+    assert_eq!(
+        instance.field(&running, "state").as_deref(),
+        Some("running")
+    );
+    fs::write(release, "").unwrap();
+    eventually(|| instance.field(&running, "exit_code").as_deref() == Some("7"));
+    let mut daemon = instance.daemon.take().unwrap();
+    eventually(|| daemon.try_wait().unwrap().is_some());
+    assert!(daemon.wait().unwrap().success());
+}
+
+#[test]
+fn systemd_start_failure_finishes_the_job_with_an_error() {
+    let mut instance = Instance::new();
+    instance.start();
+    success(instance.hr(&["hold"]));
+    let directory = instance.root.join("job-cwd");
+    fs::create_dir(&directory).unwrap();
+    let id = success(
+        instance
+            .command()
+            .current_dir(&directory)
+            .args(["--", "/bin/true"])
+            .output()
+            .unwrap(),
+    );
+    let id = id.trim();
+    fs::remove_dir(directory).unwrap();
+    success(instance.hr(&["resume"]));
+    assert_eq!(instance.wait(id).status.code(), Some(1));
+    let status = success(instance.hr(&["status"]));
+    assert!(status.contains("Admission: broken — last launch failed: systemd start job: failed"));
+    assert!(status.contains("Failed to start") && status.contains("systemd start job: failed"));
 }
 
 #[test]
@@ -243,6 +319,8 @@ fn socket_activation_queues_during_restart() {
     }
     let _cleanup = Activation(unit.clone());
     let runtime = instance.root.join("run");
+    let binary = instance.root.join("hr");
+    fs::copy(HR, &binary).unwrap();
     success(
         Command::new("systemd-run")
             .args([
@@ -255,6 +333,7 @@ fn socket_activation_queues_during_restart() {
                 "--socket-property=SocketMode=0600",
                 "--socket-property=DirectoryMode=0700",
                 "--property=ExecStartPre=/bin/sleep 1",
+                "--property=Restart=always",
                 &format!("--setenv=HEADROOM_INSTANCE={}", instance.name),
                 &format!("--setenv=XDG_RUNTIME_DIR={}", instance.root.display()),
                 &format!("--setenv=HEADROOM_RUNTIME_DIR={}", runtime.display()),
@@ -266,7 +345,7 @@ fn socket_activation_queues_during_restart() {
                     "--setenv=HEADROOM_CONFIG_DIR={}",
                     instance.root.join("config").display()
                 ),
-                HR,
+                binary.to_str().unwrap(),
                 "_daemon",
             ])
             .output()
@@ -300,6 +379,30 @@ fn socket_activation_queues_during_restart() {
     assert!(submit.try_wait().unwrap().is_none());
     let next_id = success(submit.wait_with_output().unwrap());
     assert_eq!(instance.wait(next_id.trim()).status.code(), Some(0));
+
+    let pid = || {
+        success(
+            systemctl(&[
+                "show",
+                "--value",
+                "-p",
+                "MainPID",
+                &format!("{unit}.service"),
+            ])
+            .unwrap(),
+        )
+        .trim()
+        .parse::<u32>()
+        .unwrap()
+    };
+    let old_pid = pid();
+    assert_ne!(old_pid, 0);
+    success(instance.hr(&["hold"]));
+    let queued = instance.submit("exit 8");
+    instance.replace_binary(&binary);
+    eventually(|| ![0, old_pid].contains(&pid()));
+    success(instance.hr(&["resume"]));
+    assert_eq!(instance.wait(&queued).status.code(), Some(8));
 }
 
 #[test]

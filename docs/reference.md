@@ -2,7 +2,9 @@
 
 ## Install
 
-On x86-64 Linux with a Rust toolchain and Cargo, cgroup v2, and a systemd user manager, run `./install.sh`. It builds the release binary, links `hr` and `headroom` into `~/.local/bin`, and enables the user socket and reservation watch path. Keep the checkout in place. The scheduler reloads `~/.config/headroom/config.toml` about once a second. Each job keeps the memory estimate assigned at submission. Running jobs survive a scheduler restart.
+On x86-64 Linux with a Rust toolchain and Cargo, cgroup v2, and a systemd user manager, run `./install.sh`. It builds the release binary, links `hr` and `headroom` into `~/.local/bin`, and enables the user socket and reservation watch path. Keep the checkout in place. The scheduler reloads `~/.config/headroom/config.toml` about once a second. Each job keeps the memory estimate assigned at submission.
+
+Reinstalling restarts the scheduler if it is active. If a rebuild replaces the binary while the scheduler is running, the scheduler keeps using its installed executable path for job helpers and restarts once its active jobs and client requests finish. Running jobs have their own systemd units. After a service restart the scheduler reconnects to those units and reads any results they wrote while it was down.
 
 ## Transparent queueing for agents
 
@@ -63,6 +65,8 @@ headroom cancel 7
 Set the benchmark's thread count through its own flags or environment. The examples assume the named commands are available in the submitting worktree. For timed commands Headroom samples all logical CPUs before launch and checks outside CPU usage during execution. Both thresholds and the quiet window are configurable. Starting a foreground task or setting a manual hold also invalidates an in-flight timing. A disturbed, otherwise successful sample exits 75; check the log before comparing results. Subsecond runs have limited CPU accounting resolution. Run repetitions inside a single submission.
 
 `hr status` shows host RAM used and available, memory allocated in the batch slice against admitted requests, and each executing job’s process-tree RSS against its request. It lists executing jobs first, then jobs waiting for admission, queued jobs, and recent results. Waiting reasons and failure exit codes appear on the job row. Use `hr status ID` for the full command, waiting reason, owner label, worktree, and run time. Status, history, and timeline use color on interactive terminals and honor `NO_COLOR`.
+
+A failed launch appears as `Failed to start` with the scheduler’s error. If the most recent launch failed, the admission header shows the error for up to five minutes or until a later launch succeeds. Use `hr status ID` to read the full error.
 
 Poll status with the returned ID across command timeouts. `wait` returns the job’s exit code. Detached job logs combine stdout and stderr. Explicitly submitted commands receive argv, cwd, and a basic environment that includes `HOME`, `PATH`, `LANG`, `LC_*`, the virtualenv and conda prefixes, `PYTHONPATH`, and `LD_LIBRARY_PATH`. They also get the names listed in `forward_env` in `config.toml`, where a trailing `*` matches a prefix, and any `--env NAME` given on submission. Name the variables a benchmark depends on, or set them inside the command with `env NAME=value`. Nested `headroom -- …` runs inline with the outer budget and timing policy. Keep all workload children in the foreground. Canceling a queued job prevents launch. Canceling an active job stops its systemd service and its processes.
 

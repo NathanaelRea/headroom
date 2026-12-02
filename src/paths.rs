@@ -1,4 +1,77 @@
-use std::{env, io, path::PathBuf};
+use std::{
+    env,
+    ffi::OsStr,
+    fs::{self, Metadata},
+    io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone)]
+pub(crate) struct Executable {
+    path: PathBuf,
+    running: Metadata,
+}
+
+impl Executable {
+    pub fn current() -> io::Result<Self> {
+        let running = fs::metadata("/proc/self/exe")?;
+        // Keep a verified invocation symlink (such as ~/.local/bin/hr) as-is.
+        let invoked = env::args_os()
+            .next()
+            .filter(|arg| arg.as_bytes().contains(&b'/'))
+            .and_then(|arg| std::path::absolute(arg).ok())
+            .filter(|path| fs::metadata(path).is_ok_and(|file| same_file(&file, &running)));
+        let path = if let Some(path) = invoked {
+            path
+        } else {
+            let path = env::current_exe()?;
+            if let Some(original) = path.as_os_str().as_bytes().strip_suffix(b" (deleted)")
+                && !fs::metadata(&path).is_ok_and(|file| same_file(&file, &running))
+            {
+                PathBuf::from(OsStr::from_bytes(original))
+            } else {
+                path
+            }
+        };
+        Ok(Self { path, running })
+    }
+
+    fn checked_metadata(&self) -> io::Result<Metadata> {
+        let result = (|| -> io::Result<Metadata> {
+            let file = fs::metadata(&self.path)?;
+            if !file.is_file() {
+                return Err(io::Error::other("expected a regular file"));
+            }
+            rustix::fs::access(&self.path, rustix::fs::Access::EXEC_OK)?;
+            Ok(file)
+        })();
+        result.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("headroom executable {}: {error}", self.path.display()),
+            )
+        })
+    }
+
+    pub fn checked_path(&self) -> io::Result<&Path> {
+        self.checked_metadata()?;
+        Ok(self.path())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn replaced(&self) -> bool {
+        self.checked_metadata()
+            .is_ok_and(|file| !same_file(&file, &self.running))
+    }
+}
+
+fn same_file(left: &Metadata, right: &Metadata) -> bool {
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
 
 pub(crate) struct Paths {
     pub instance: String,

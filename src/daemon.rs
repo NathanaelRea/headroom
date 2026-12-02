@@ -4,7 +4,7 @@ use crate::{
     db::{self, Fallible, Job},
     exec::{self, ResultRecord},
     host,
-    paths::Paths,
+    paths::{Executable, Paths},
     proto::{self, Request, Response, Submission},
     systemd::{self, ManagerProxy},
     timeline::{self, SchedulerState},
@@ -29,7 +29,9 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    signal::unix::{SignalKind, signal},
     sync::mpsc,
+    task::JoinSet,
 };
 
 type Reply = mpsc::Sender<Response>;
@@ -330,6 +332,7 @@ impl Usage {
 
 struct Daemon<'a> {
     paths: Arc<Paths>,
+    executable: Executable,
     db: Connection,
     manager: ManagerProxy<'a>,
     waiters: Vec<(i64, Reply)>,
@@ -364,6 +367,10 @@ impl Daemon<'_> {
             else {
                 continue;
             };
+            // A fast unit may record an exit before its systemd start result arrives.
+            if self.pending_launches.contains(&id) {
+                continue;
+            }
             let record: ResultRecord = match fs::read(&file)
                 .map_err(Box::<dyn std::error::Error>::from)
                 .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
@@ -374,11 +381,11 @@ impl Daemon<'_> {
                     continue;
                 }
             };
-            if db::job(&self.db, id)?.is_none() {
+            let Some(job) = db::job(&self.db, id)? else {
                 continue;
-            }
+            };
             crash_at("after-unit-exit");
-            if self.require_job(id)?.finished() {
+            if job.finished() {
                 fs::remove_file(file)?;
                 continue;
             }
@@ -393,7 +400,13 @@ impl Daemon<'_> {
             } else {
                 &record.service_result
             };
-            db::finish(&mut self.db, id, "done", outcome, code, Some(&record))?;
+            // The launch failed before _exec consumed the payload.
+            let state = if job.error_message.is_some() && self.env_file(id).exists() {
+                "interrupted"
+            } else {
+                "done"
+            };
+            db::finish(&mut self.db, id, state, outcome, code, Some(&record))?;
             self.discard_env(id);
             fs::remove_file(file)?;
         }
@@ -708,8 +721,12 @@ impl Daemon<'_> {
         Ok((gone, disturbed))
     }
 
+    fn env_file(&self, id: i64) -> PathBuf {
+        self.paths.runtime.join("env").join(id.to_string())
+    }
+
     fn discard_env(&self, id: i64) {
-        let _ = fs::remove_file(self.paths.runtime.join("env").join(id.to_string()));
+        let _ = fs::remove_file(self.env_file(id));
     }
 
     async fn recover(&mut self) -> Fallible<()> {
@@ -815,6 +832,7 @@ impl Daemon<'_> {
             .and_then(|caller| caller.streams.take());
         let bus = self.manager.inner().connection().clone();
         let paths = self.paths.clone();
+        let executable = self.executable.clone();
         let factor = self.config.memory_high_factor;
         let events = self.events.clone();
         tokio::spawn(async move {
@@ -823,6 +841,7 @@ impl Daemon<'_> {
                 Ok(manager) => systemd::launch(
                     &manager,
                     &paths,
+                    &executable,
                     &job,
                     factor,
                     streams
@@ -841,16 +860,18 @@ impl Daemon<'_> {
     async fn launched(&mut self, id: i64, result: Result<(), String>) -> Fallible<()> {
         self.pending_launches.remove(&id);
         let stop = self.stop_after_launch.remove(&id);
-        self.ingest()?;
-        if self.require_job(id)?.finished() {
-            return Ok(());
-        }
-        if let Err(error) = result {
+        if let Err(error) = &result {
             eprintln!("hr: launch {id}: {error}");
             self.db.execute(
                 "UPDATE jobs SET error_message=? WHERE id=?",
                 params![error, id],
             )?;
+        }
+        self.ingest()?;
+        if self.require_job(id)?.finished() {
+            return Ok(());
+        }
+        if result.is_err() {
             // A timeout can leave a unit running. Keep tracking that unit.
             if !systemd::units(&self.manager, &self.paths)
                 .await?
@@ -1208,13 +1229,15 @@ impl Daemon<'_> {
         Ok(())
     }
 
-    async fn refresh(&mut self, tick: bool) -> Fallible<()> {
+    async fn refresh(&mut self, tick: bool, stopping: bool) -> Fallible<()> {
         self.ingest()?;
         if tick {
             self.sample()?;
         }
         self.reap_callers().await?;
-        self.launch_waiting(tick)?;
+        if !stopping {
+            self.launch_waiting(tick)?;
+        }
         let backlog = self.backlog()?;
         for usage in self.usage.values_mut() {
             if tick || usage.seconds == 0.0 {
@@ -1224,10 +1247,23 @@ impl Daemon<'_> {
         self.ingest()?;
         Ok(())
     }
+
+    fn ready_to_restart(&self) -> Fallible<bool> {
+        Ok(self.pending_launches.is_empty()
+            && self.unacknowledged.is_empty()
+            && self.executable.replaced()
+            && !self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('launching','running'))",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?)
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(paths: Paths) -> Fallible<()> {
+    let executable = Executable::current()?;
+    let mut terminate = signal(SignalKind::terminate())?;
     private_dir(&paths.runtime.join("env"))?;
     private_dir(&paths.control)?;
     private_dir(&paths.state.join("results"))?;
@@ -1259,6 +1295,7 @@ pub async fn run(paths: Paths) -> Fallible<()> {
     let config = crate::client::load_config(&paths.config).unwrap_or_default();
     let mut daemon = Daemon {
         paths: Arc::new(paths),
+        executable,
         manager,
         db,
         waiters: Vec::new(),
@@ -1281,13 +1318,21 @@ pub async fn run(paths: Paths) -> Fallible<()> {
     };
     daemon.recover().await?;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut connections = JoinSet::new();
+    let mut stopping = false;
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            _ = terminate.recv(), if !stopping => {
+                // A service restart preserves job units. Settle outstanding starts
+                // before leaving so recovery can match them to their job rows.
+                stopping = true;
+            }
+            accepted = listener.accept(), if !stopping => {
                 let socket = accepted?.0;
                 let tx = tx.clone();
-                tokio::spawn(async move { let _ = connection(socket, tx).await; });
+                connections.spawn(async move { let _ = connection(socket, tx).await; });
             }
+            _ = connections.join_next(), if !connections.is_empty() => {}
             Some(event) = rx.recv() => {
                 match event {
                     Event::Request(request, reply, caller) => daemon.request(request, reply, caller).await,
@@ -1303,14 +1348,21 @@ pub async fn run(paths: Paths) -> Fallible<()> {
                         }
                     }
                 }
-                daemon.refresh(false).await?;
+                daemon.refresh(false, stopping).await?;
             }
             _ = tick.tick() => {
+                if !stopping && connections.is_empty() && daemon.ready_to_restart()? {
+                    eprintln!("hr: executable replaced, restarting scheduler");
+                    return Ok(());
+                }
                 if let Ok(config) = crate::client::load_config(&daemon.paths.config) {
                     daemon.config = config;
                 }
-                daemon.refresh(true).await?;
+                daemon.refresh(true, stopping).await?;
             }
+        }
+        if stopping && daemon.pending_launches.is_empty() && daemon.unacknowledged.is_empty() {
+            return Ok(());
         }
     }
 }

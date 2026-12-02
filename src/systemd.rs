@@ -1,6 +1,6 @@
 use crate::{
     db::{Fallible, Job},
-    paths::Paths,
+    paths::{Executable, Paths},
 };
 use futures_util::StreamExt;
 use std::{fs::File, os::fd::BorrowedFd, time::Duration};
@@ -55,20 +55,23 @@ pub(crate) trait Manager {
 pub async fn launch(
     manager: &ManagerProxy<'_>,
     paths: &Paths,
+    executable: &Executable,
     job: &Job,
     memory_high_factor: Option<f64>,
     streams: Option<[BorrowedFd<'_>; 2]>,
 ) -> Fallible<()> {
+    let binary = executable
+        .checked_path()?
+        .to_str()
+        .ok_or("headroom executable path is not valid UTF-8")?;
     let mut signals = manager.receive_job_removed().await?;
-    let binary = std::env::current_exe()?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| "invalid executable path")?;
+    // A binary replacement can occur before either hook runs. Keep the helper
+    // arguments and their runtime payload and result formats compatible.
     let command = |action: &str| {
         vec![(
-            binary.clone(),
+            binary.to_owned(),
             vec![
-                binary.clone(),
+                binary.to_owned(),
                 action.into(),
                 job.id.to_string(),
                 paths.runtime.to_string_lossy().into_owned(),

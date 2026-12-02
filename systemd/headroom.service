@@ -7,7 +7,7 @@ After=headroom.socket background-headroom.slice
 [Service]
 ExecStart=%h/.local/bin/hr _daemon
 Slice=background.slice
-Restart=on-failure
+Restart=always
 UMask=0077
 RuntimeDirectory=headroom
 RuntimeDirectoryMode=0700

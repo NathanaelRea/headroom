@@ -16,6 +16,7 @@ pub(crate) const GIB: f64 = 1_073_741_824.0;
 pub const LIVE_ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l";
 pub const LIVE_EXIT: &str = "\x1b[?7h\x1b[?25h\x1b[?1049l";
 pub const LIVE_REFRESH: std::time::Duration = std::time::Duration::from_secs(1);
+const RECENT_LAUNCH_SECONDS: f64 = 300.0;
 
 #[derive(Clone, Copy, Default)]
 pub struct Display {
@@ -119,6 +120,7 @@ pub struct StatusRow {
     pub quiet: bool,
     pub pin_cpu: Option<u32>,
     pub reason: String,
+    pub error_message: Option<String>,
     pub argv: Vec<String>,
     pub label: String,
     pub cwd: String,
@@ -126,6 +128,14 @@ pub struct StatusRow {
     pub submitted: f64,
     pub started: Option<f64>,
     pub finished: Option<f64>,
+}
+
+impl StatusRow {
+    fn launch_error(&self) -> Option<&str> {
+        self.error_message
+            .as_deref()
+            .filter(|_| self.state == State::Interrupted)
+    }
 }
 
 #[derive(Default)]
@@ -224,7 +234,34 @@ pub fn render_status(
         .filter(|row| matches!(row.state, State::Executing | State::Starting))
         .map(|row| row.memory_gib)
         .sum();
-    let admission = if admission_reason.is_empty() {
+    let recent_failure = rows
+        .iter()
+        .filter(|row| {
+            row.started.is_some()
+                && (matches!(row.state, State::Executing | State::Finished)
+                    || row.launch_error().is_some())
+        })
+        .max_by(|a, b| {
+            a.started
+                .unwrap_or_default()
+                .total_cmp(&b.started.unwrap_or_default())
+                .then(a.id.cmp(&b.id))
+        })
+        .filter(|row| {
+            row.finished
+                .is_some_and(|finished| *now - finished <= RECENT_LAUNCH_SECONDS)
+        })
+        .and_then(StatusRow::launch_error);
+    let broken;
+    let admission = if let Some(error) = recent_failure {
+        let summary = error.lines().next().unwrap_or_default();
+        broken = styled(
+            &format!("broken — last launch failed: {summary}"),
+            "31",
+            display.color,
+        );
+        &broken
+    } else if admission_reason.is_empty() {
         "open"
     } else {
         admission_reason
@@ -304,6 +341,9 @@ pub fn render_status(
                 State::Waiting => ("Waiting".into(), "33"),
                 State::Starting => ("Starting".into(), "39"),
                 State::Queued => ("Queued".into(), "36"),
+                State::Interrupted if row.launch_error().is_some() => {
+                    ("Failed to start".into(), "31")
+                }
                 State::Interrupted => ("Interrupted".into(), "31"),
                 State::Canceled => ("Canceled".into(), "39"),
                 State::Finished if row.oom => ("Failed (oom)".into(), "31"),
@@ -395,6 +435,7 @@ pub fn render_status(
                 .map(|cpu| format!("pinned to CPU {cpu}"))
                 .unwrap_or_default(),
             State::Waiting => row.reason.clone(),
+            State::Interrupted => row.launch_error().unwrap_or_default().to_owned(),
             _ => String::new(),
         };
         if note == "waiting for an earlier quiet benchmark"
@@ -418,6 +459,11 @@ pub fn render_status(
             )?;
             if row.blocking {
                 writeln!(out, "       Output went to the caller.")?;
+            }
+            if row.state != State::Interrupted
+                && let Some(message) = &row.error_message
+            {
+                writeln!(out, "       {message}")?;
             }
         } else {
             let width = display.width.map(|width| {
@@ -499,20 +545,20 @@ pub fn render_live_frame(
 /// the same snapshot to the live renderer on each refresh.
 pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
     let db = db::read_only(paths)?;
-    // Older databases do not have wait_category until the admission migration.
+    // The admission migration added both wait_category and error_message.
     let has_category: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='wait_category')",
         [],
         |row| row.get(0),
     )?;
-    let category = if has_category {
-        "wait_category"
+    let admission_columns = if has_category {
+        "wait_category,error_message"
     } else {
-        "NULL"
+        "NULL,NULL"
     };
     let mut query = db.prepare(&format!(
         "SELECT id,state,exit_code,service_result,memory_gib,quiet,pin_cpu,wait_reason,
-                argv,label,cwd,blocking,submitted,started,finished,{category} FROM jobs"
+                argv,label,cwd,blocking,submitted,started,finished,{admission_columns} FROM jobs"
     ))?;
     let root = Path::new("/sys/fs/cgroup");
     let uid = rustix::process::getuid().as_raw();
@@ -553,6 +599,7 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
             quiet: row.get(5)?,
             pin_cpu: row.get(6)?,
             reason: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            error_message: row.get(16)?,
             argv: serde_json::from_str(&row.get::<_, String>(8)?)?,
             label: row.get(9)?,
             cwd: row.get(10)?,
@@ -985,6 +1032,7 @@ mod tests {
             } else {
                 String::new()
             },
+            error_message: None,
             argv: argv.iter().map(|arg| (*arg).into()).collect(),
             cwd: "/tmp".into(),
             label: "fixture".into(),
@@ -1018,7 +1066,10 @@ mod tests {
             )
             .unwrap();
             let output = String::from_utf8(actual).unwrap();
-            let jobs: Vec<_> = output.lines().filter(|line| line.starts_with('#')).collect();
+            let jobs: Vec<_> = output
+                .lines()
+                .filter(|line| line.starts_with('#'))
+                .collect();
             assert!(jobs[0].starts_with("#1") && jobs[0].contains("Executing"));
             assert!(jobs[1].starts_with("#2") && jobs[1].contains("Waiting"));
             assert!(jobs[2].starts_with("#3") && jobs[2].contains("Failed (1)"));
@@ -1043,6 +1094,7 @@ mod tests {
             quiet: id == 8,
             pin_cpu: None,
             reason: "waiting for an earlier quiet benchmark".into(),
+            error_message: None,
             argv: vec!["cmd".into()],
             label: "fixture".into(),
             cwd: "/tmp".into(),
