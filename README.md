@@ -8,10 +8,10 @@ A quiet benchmark waits for the machine to settle and holds queued jobs until it
 
 ## Install
 
-Requires x86-64 Linux, Python 3.11+, cgroup v2, and a systemd user manager.
+Requires x86-64 Linux, a Rust toolchain with Cargo, cgroup v2, and a systemd user manager.
 
 ```sh
-./install
+./install.sh
 ```
 
 Keep the checkout in place. Put `~/.local/bin` first in your agent’s PATH so Headroom can catch the commands you list in `~/.config/headroom/heavy.toml`. Run `hr shims` after adding a new program. [Example rules](heavy.example.toml)

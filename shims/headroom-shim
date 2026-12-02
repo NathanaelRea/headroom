@@ -1,15 +1,11 @@
 #!/bin/sh
-# Headroom shim, linked into ~/.local/bin by `headroom shims` for programs named in
+# Headroom shim, linked into ~/.local/bin by `hr shims` for programs named in
 # ~/.config/headroom/heavy.toml. Inside an agent's shell, listed heavy commands queue
 # transparently. Everything else, and every non-agent shell, runs the real program.
 name=${0##*/}
 if [ "${HEADROOM_ACTIVE:-}" != 1 ] && { [ -n "${CLAUDECODE:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || [ -n "${T3CODE_THREAD_ID:-}" ]; }; then
     repo=$(dirname -- "$(readlink -f -- "$0")")/..
-    backend=${HEADROOM_BACKEND:-}
-    if [ "$backend" = rust ] || { [ -z "$backend" ] && [ -f "$repo/.headroom-rust" ]; }; then
-        exec "${HEADROOM_RUST_BIN:-$repo/target/release/hr}" _shim "$name" "$@"
-    fi
-    exec /usr/bin/python3 "$repo/headroom" _shim "$name" "$@"
+    exec "${HEADROOM_RUST_BIN:-$repo/target/release/hr}" _shim "$name" "$@"
 fi
 IFS=:
 for dir in $PATH; do

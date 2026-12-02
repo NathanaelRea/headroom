@@ -91,14 +91,6 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
         }
         ["history", options @ ..] => return history(&paths, options),
         ["timeline"] | ["timeline", "--json"] => timeline::show(&paths, args.len() == 2)?,
-        ["_import-legacy"] | ["_import-legacy", _] => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&paths.state)?;
-            let source = args.get(1).map_or(paths.state.as_path(), Path::new);
-            timeline::import_legacy(source, &mut db::open(&paths)?)?;
-        }
         [action @ ("cancel" | "wait" | "log"), options @ ..] => {
             return manage(&paths, action, options);
         }
@@ -181,24 +173,10 @@ fn parse_id(id: &str) -> Fallible<i64> {
     Ok(parsed)
 }
 
-fn python_repr(value: &str) -> String {
-    if value.contains('\'') && !value.contains('"') {
-        format!("{value:?}")
-    } else {
-        let escaped = value
-            .replace('\\', "\\\\")
-            .replace('\'', "\\'")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t");
-        format!("'{escaped}'")
-    }
-}
-
 fn positive(value: &str) -> Fallible<f64> {
     let number: f64 = value
         .parse()
-        .map_err(|_| format!("could not convert string to float: {}", python_repr(value)))?;
+        .map_err(|_| format!("could not convert string to float: {value:?}"))?;
     if !number.is_finite() || number <= 0.0 {
         return Err("expected a positive finite number".into());
     }
@@ -344,14 +322,7 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
     let command = argv.first().ok_or(HELP)?;
     let program = if blocking { "headroom run" } else { "headroom" };
     let usage = format!("usage: {program} [-h] [--quiet] [--memory MEMORY] [--env ENV]");
-    const FLAGS: &[&str] = &[
-        "--help",
-        "--quiet",
-        "--memory",
-        "--env",
-        "--submitted",
-        "--pin-cpu",
-    ];
+    const FLAGS: &[&str] = &["--help", "--quiet", "--memory", "--env", "--pin-cpu"];
     let mut options = args[..separator].iter().copied().peekable();
     let mut quiet = false;
     let mut memory = None;
@@ -380,8 +351,8 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
                     program,
                     &usage,
                     &format!(
-                        "argument {option}: ignored explicit argument {}",
-                        python_repr(attached.unwrap_or_default())
+                        "argument {option}: ignored explicit argument {:?}",
+                        attached.unwrap_or_default()
                     ),
                 ));
             }
@@ -405,10 +376,7 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
                             return Ok(argument_error(
                                 program,
                                 &usage,
-                                &format!(
-                                    "argument --memory: invalid positive value: {}",
-                                    python_repr(value)
-                                ),
+                                &format!("argument --memory: invalid positive value: {value:?}"),
                             ));
                         }
                     },
@@ -419,17 +387,6 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
                         } else {
                             value.parse()?
                         })
-                    }
-                    "--submitted" if value.parse::<f64>().is_ok() => {}
-                    "--submitted" => {
-                        return Ok(argument_error(
-                            program,
-                            &usage,
-                            &format!(
-                                "argument --submitted: invalid float value: {}",
-                                python_repr(value)
-                            ),
-                        ));
                     }
                     _ => unreachable!(),
                 }

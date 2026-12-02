@@ -214,12 +214,7 @@ fn shell_shim_passes_through_outside_agents_and_inside_jobs() {
         shims.join("fakeprog"),
     )
     .unwrap();
-    for (agent, active, backend) in [
-        (false, false, "rust"),
-        (true, true, "rust"),
-        (true, false, "python"),
-        (true, false, "rust"),
-    ] {
+    for (agent, active) in [(false, false), (true, true), (true, false)] {
         let output = Command::new(shims.join("fakeprog"))
             .env_clear()
             .envs(instance.environment())
@@ -229,7 +224,6 @@ fn shell_shim_passes_through_outside_agents_and_inside_jobs() {
             )
             .env("CLAUDECODE", if agent { "1" } else { "" })
             .env("HEADROOM_ACTIVE", if active { "1" } else { "" })
-            .env("HEADROOM_BACKEND", backend)
             .env("HEADROOM_RUST_BIN", HR)
             .arg("a b")
             .output()
@@ -282,70 +276,4 @@ finally:
             .output()
             .unwrap(),
     );
-}
-
-#[test]
-fn help_and_usage_match_python() {
-    let instance = Instance::new();
-    for args in [
-        &[][..],
-        &["-h"],
-        &["--help"],
-        &["status", "--all", "1"],
-        &["wait", "--timeout"],
-        &["wait", "--timeout", "0", "1"],
-        &["cancel", "invalid"],
-        &["log"],
-        &["foreground", "--"],
-        &["user", "--pid"],
-        &["history", "-h"],
-        &["history", "--bad"],
-        &["timeline", "--bad"],
-        &["run", "--memory", "0", "--", "true"],
-        &["--bogus", "--", "true"],
-    ] {
-        let expected = Command::new("python3")
-            .arg(format!("{REPO}/headroom"))
-            .envs(instance.environment())
-            .args(args)
-            .output()
-            .unwrap();
-        let actual = instance.run(args);
-        assert_eq!(
-            actual.status.code(),
-            expected.status.code(),
-            "{args:?}: {actual:?}"
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&actual.stdout),
-            // The Rust help drops Pueue from "print a job ID"; otherwise output is identical.
-            String::from_utf8_lossy(&expected.stdout).replace("a Pueue job ID", "a job ID"),
-            "{args:?}"
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&actual.stderr),
-            String::from_utf8_lossy(&expected.stderr).replace("a Pueue job ID", "a job ID"),
-            "{args:?}"
-        );
-    }
-}
-
-#[test]
-fn legacy_import_is_repeatable_and_visible_through_history() {
-    let instance = Instance::new();
-    let history = instance.root.join("state/history");
-    fs::create_dir_all(&history).unwrap();
-    fs::write(
-        history.join("sample.json"),
-        r#"{"token":"legacy-record","quiet":true,"command":["echo"]}"#,
-    )
-    .unwrap();
-    for _ in 0..2 {
-        success(instance.run(&["_import-legacy"]));
-    }
-    let records: serde_json::Value =
-        serde_json::from_str(&success(instance.run(&["history", "--quiet", "--json"]))).unwrap();
-    let records = records.as_array().unwrap();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0]["token"], "legacy-record");
 }
