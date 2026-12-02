@@ -123,7 +123,7 @@ pub fn order_reason(
     }
 }
 
-// Python's default :g uses six significant digits.
+// Use six significant digits for memory estimates in admission messages.
 fn gib_text(value: f64) -> String {
     let scientific = format!("{value:.5e}");
     let Some((mantissa, exponent)) = scientific.split_once('e') else {

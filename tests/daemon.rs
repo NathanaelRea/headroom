@@ -155,24 +155,12 @@ fn eventually(mut condition: impl FnMut() -> bool) {
 #[test]
 fn detached_exit_and_environment_privacy() {
     let mut instance = Instance::new();
-    let config = instance.root.join("config");
-    let legacy = instance.root.join("legacy-fixture");
-    fs::create_dir(&legacy).unwrap();
-    fs::write(
-        config.join("pueue.yml"),
-        serde_json::json!({
-            "shared": {"pueue_directory": legacy}
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(legacy.join("state.json"), r#"{"tasks":{"53":{},"12":{}}}"#).unwrap();
     instance.start();
     let id = instance.submit(&format!(
         "test \"$HRTEST_SECRET\" = private-test-''value || exit 9; '{}' -- /bin/echo output || exit 8; sleep 1; exit 7",
         HR
     ));
-    assert_eq!(id, "54");
+    assert_eq!(id, "1");
     instance.running(&id);
     let properties = success(systemctl(&["show", &instance.unit(&id)]).unwrap());
     assert!(properties.contains("ActiveState=active"));

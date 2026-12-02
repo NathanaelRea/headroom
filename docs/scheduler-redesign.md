@@ -1,7 +1,7 @@
 # Scheduler redesign: replace Pueue with a Headroom daemon on systemd
 
-Status: in progress. `docs/reference.md` still describes the shipped Pueue backend. The Python
-`headroom` script, `user_work.py` and `test_headroom.py` are the behavior reference until cutover.
+The Rust scheduler has shipped. This document records the redesign and its original cutover plan.
+See [the reference](reference.md) for current installation and operation.
 
 ## Why
 
@@ -93,7 +93,7 @@ History records live in SQLite (one JSON record per job). New records set `token
 
 Every command in the Python `HELP` and in `docs/reference.md` keeps its flags, output format and exit codes: `run`, detached submission, `status [--live|--all|ID]`, `log`, `wait [--timeout]` (124 on timeout), `cancel`, `history [--quiet] [--details|--json]`, `timeline [--json]`, `foreground`, `hold`, `resume`, `user …`, `shims`. Exit codes 125 (blocking caller went away) and 75 (quiet run disturbed). Environment forwarding (`BASE_ENV`, `forward_env`, `--env`, whole caller env through the shim). `heavy.toml` rules unchanged, including `when_env` and `pin_cpu`. `hr status` shows host RAM, the slice's allocation against commitments, and each job's cgroup memory against its request.
 
-Job IDs stay integers. Start the SQLite sequence above the highest Pueue task ID (from the Pueue `state.json`, if present) so IDs never collide.
+Job IDs stay integers. During cutover, the scheduler seeded the SQLite sequence above the highest Pueue task ID when available. Fresh databases now start at 1.
 
 ## Isolated instances
 
@@ -109,11 +109,11 @@ Job IDs stay integers. Start the SQLite sequence above the highest Pueue task ID
 | batch slice | `background-headroom.slice` | `background-headroomX.slice` |
 | config dir | `~/.config/headroom` | same, unless `HEADROOM_CONFIG_DIR` is set |
 
-`HEADROOM_CONFIG_DIR`, `HEADROOM_STATE_DIR` and `HEADROOM_RUNTIME_DIR` override the computed paths (for tests). Integration tests use a unique instance name per test so they can run against the real user systemd alongside the production Pueue backend. Never touch the production instance, `headroom.service` or Pueue during development.
+`HEADROOM_CONFIG_DIR`, `HEADROOM_STATE_DIR` and `HEADROOM_RUNTIME_DIR` override the computed paths (for tests). Integration tests use a unique instance name per test so they can run against a systemd user manager. Leave the production instance and its units alone during development.
 
 ## Phases
 
-Each phase ends with `cargo test` passing (and `python3 -m unittest test_headroom` still passing until removal).
+The original plan required `cargo test` at the end of each phase and the Python suite through the cutover.
 
 0. **Prototypes** — done, see findings below.
 1. **Skeleton.** Socket protocol, SQLite schema with migrations, `_exec`, `_record`, the isolated instance. Detached submit, status and cancel work end to end without admission.
@@ -158,7 +158,7 @@ Each phase ends with `cargo test` passing (and `python3 -m unittest test_headroo
 | `client.rs` | argv dispatch, `run`/submit/`wait`/`cancel`/`log`, blocking client, reattach |
 | `paths.rs` | instance selection and every path/unit/slice name |
 | `proto.rs` | framing, request/response types, `SCM_RIGHTS`, `SO_PEERCRED` |
-| `db.rs` | schema, migrations, job rows, history records, Pueue ID seeding |
+| `db.rs` | schema, migrations, job rows, history records |
 | `daemon.rs` | event loop, admission walk, launch, completion ingest, recovery |
 | `systemd.rs` | D-Bus Manager proxy: start/stop/list units, JobRemoved |
 | `exec.rs` | `_exec`, `_record` |

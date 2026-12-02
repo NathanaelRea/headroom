@@ -586,7 +586,7 @@ pub fn show(paths: &Paths, id: Option<i64>, all: bool) -> Fallible<()> {
     )
 }
 
-/// Preserve the input object order, which Python uses for JSON and detail rows.
+/// Preserve the stored field order in JSON and detail rows.
 pub(crate) enum Json {
     Object(Vec<(String, Json)>),
     Array(Vec<Json>),
@@ -726,7 +726,7 @@ fn local_timestamp(time: f64) -> String {
     let carry = ((time - whole) * 1_000_000.0).round_ties_even() == 1_000_000.0;
     let seconds = whole as libc::time_t + i64::from(carry);
     let mut date = std::mem::MaybeUninit::uninit();
-    // localtime_r uses the process timezone, as datetime.fromtimestamp does.
+    // localtime_r uses the process timezone.
     if unsafe { libc::localtime_r(&seconds, date.as_mut_ptr()) }.is_null() {
         return "-".into();
     }
@@ -882,7 +882,7 @@ pub fn render_history(
 
 pub fn show_history(paths: &Paths, format: HistoryFormat, quiet_only: bool) -> Fallible<()> {
     let records = if paths.database().try_exists()? {
-        crate::timeline::history_records(&db::read_only(paths)?)?
+        db::history_records(&db::read_only(paths)?)?
     } else {
         Vec::new()
     };
@@ -965,28 +965,11 @@ fn terminal_lines() -> usize {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use std::process::Command;
-
-    pub(crate) fn python(script: &str, args: &[&str]) -> Vec<u8> {
-        let output = Command::new("python3")
-            .arg("-c")
-            .arg(script)
-            .args(args)
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output.stdout
-    }
 
     #[test]
-    fn status_matches_python_at_two_widths() {
+    fn status_compacts_admission_reasons_on_narrow_terminals() {
         let reason = "4.5 GiB available; 6.7 GiB needed including desktop reserve";
         let make_row = |id, state, argv: &[&str]| StatusRow {
             id,
@@ -1022,43 +1005,6 @@ pub(crate) mod tests {
             ..StatusSnapshot::default()
         };
         for width in [80, 160] {
-            let expected = python(
-                r#"
-import os, sys
-from datetime import datetime
-from pathlib import Path
-from unittest.mock import patch
-from test_headroom import hr, task, entry
-os.environ['COLUMNS'] = sys.argv[1]
-when = lambda seconds: datetime.fromtimestamp(seconds).astimezone().isoformat()
-tasks = [task('3', 'Done', {'Failed': 1}), task('2', 'Running'), task('1', 'Running')]
-for t in tasks:
-    t.update(created_at=when(1000), path='/tmp', label='fixture')
-    t['envs']['HEADROOM_TOKEN'] = t['id']
-tasks[0]['status']['Done'].update(start=when(1003), end=when(1006))
-jobs = {'1': dict(entry(1, admitted=True), pid=123, changed=1003, reason='', pin_cpu=4),
-        '2': dict(entry(2, quiet=True), reason=sys.argv[2])}
-requests = [hr.SimpleNamespace(memory=4, command=cmd, quiet=i==1)
-            for i, cmd in enumerate([['first\nsecond'], ['bench', 'two words'], ['build']])]
-class Clock(datetime):
-    @classmethod
-    def now(cls): return datetime.fromtimestamp(1010)
-frame = hr.TerminalFrame()
-with (hr.redirect_stdout(frame), patch.object(hr, 'datetime', Clock),
-      patch.object(hr, 'ledger', return_value=jobs),
-      patch.object(hr, 'hold_reason', return_value=''),
-      patch.object(hr.user_work, 'reserved', return_value=None),
-      patch.object(hr, 'host_memory', return_value=dict(MemTotal=16*hr.GIB, MemAvailable=4*hr.GIB)),
-      patch.object(hr, 'own_cgroup', return_value=Path('/headroom.service')),
-      patch.object(hr, 'cgroup_processes', return_value=({}, {})),
-      patch.object(hr, 'cgroup_used', return_value=2*hr.GIB),
-      patch.object(hr, 'process_tree_rss', return_value=2*hr.GIB),
-      patch.object(hr, 'task_request', side_effect=requests)):
-    hr.status(tasks)
-sys.stdout.write(frame.getvalue())
-"#,
-                &[&width.to_string(), reason],
-            );
             let mut actual = Vec::new();
             render_status(
                 &mut actual,
@@ -1071,10 +1017,17 @@ sys.stdout.write(frame.getvalue())
                 },
             )
             .unwrap();
-            assert_eq!(
-                String::from_utf8(actual).unwrap(),
-                String::from_utf8(expected).unwrap()
-            );
+            let output = String::from_utf8(actual).unwrap();
+            let jobs: Vec<_> = output.lines().filter(|line| line.starts_with('#')).collect();
+            assert!(jobs[0].starts_with("#1") && jobs[0].contains("Executing"));
+            assert!(jobs[1].starts_with("#2") && jobs[1].contains("Waiting"));
+            assert!(jobs[2].starts_with("#3") && jobs[2].contains("Failed (1)"));
+            assert!(jobs[2].contains(r"first\nsecond"));
+            if width == 80 {
+                assert!(jobs[1].contains("4.5/6.7 GiB avail/need"));
+            } else {
+                assert!(jobs[1].contains(reason) && jobs[1].contains("bench 'two words'"));
+            }
         }
     }
 
@@ -1158,36 +1111,18 @@ sys.stdout.write(frame.getvalue())
     }
 
     #[test]
-    fn history_matches_python() {
+    fn history_renders_metrics_and_filters_quiet_runs() {
         let records = [
             r#"{"started":2000.5,"exit_code":75,"quiet":true,"command":["bench","café 😀"],"memory_gib":4.0,"mean_rss_bytes":1073741824,"peak_rss_bytes":2147483648,"wait_seconds":9.3,"job_cpus":1.1,"wait_seconds_by_reason":{"max_parallel":2.0,"hold":5.6},"max_memory_shortfall_gib":{"host":1.23},"quiet_diagnostics":{"x":1e-07},"max_process_rss_bytes":null}"#.to_owned(),
             r#"{"started":null,"canceled_at":1000.0,"exit_code":125,"quiet":false,"command":["cancel","a'b"],"wait_seconds":4.0}"#.to_owned(),
         ];
-        for (format, quiet, width, flags) in [
-            (HistoryFormat::Table, false, 140, ""),
-            (HistoryFormat::Table, false, 95, ""),
-            (HistoryFormat::Details, false, 140, "details"),
-            (HistoryFormat::Table, true, 140, "quiet"),
-            (HistoryFormat::Json, false, 140, "json"),
+        for (format, quiet, width) in [
+            (HistoryFormat::Table, false, 140),
+            (HistoryFormat::Table, false, 95),
+            (HistoryFormat::Details, false, 140),
+            (HistoryFormat::Table, true, 140),
+            (HistoryFormat::Json, false, 140),
         ] {
-            let expected = python(
-                r#"
-import os, sys
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest.mock import patch
-from test_headroom import hr
-flags, os.environ['COLUMNS'], *records = sys.argv[1:]
-frame = hr.TerminalFrame()
-with TemporaryDirectory() as directory:
-    for i, record in enumerate(records):
-        (Path(directory) / f'{i}.json').write_text(record)
-    with hr.redirect_stdout(frame), patch.object(hr, 'HISTORY', Path(directory)):
-        hr.history(flags == 'json', flags == 'quiet', flags == 'details')
-sys.stdout.write(frame.getvalue())
-"#,
-                &[flags, &width.to_string(), &records[0], &records[1]],
-            );
             let mut actual = Vec::new();
             render_history(
                 &mut actual,
@@ -1200,10 +1135,21 @@ sys.stdout.write(frame.getvalue())
                 },
             )
             .unwrap();
-            assert_eq!(
-                String::from_utf8(actual).unwrap(),
-                String::from_utf8(expected).unwrap()
-            );
+            let output = String::from_utf8(actual).unwrap();
+            if matches!(format, HistoryFormat::Json) {
+                let rows: Vec<Value> = serde_json::from_str(&output).unwrap();
+                assert_eq!(rows[0]["command"][0], "cancel");
+                assert_eq!(rows[1]["command"][1], "café 😀");
+                assert!(rows[1]["max_process_rss_bytes"].is_null());
+                continue;
+            }
+            assert!(output.contains("Exit 75") && output.contains("PEAK GiB"));
+            assert_eq!(output.contains("Canceled"), !quiet);
+            assert_eq!(output.contains("\n  bench"), width == 95);
+            if matches!(format, HistoryFormat::Details) {
+                assert!(output.contains("max_parallel 2.0s, hold 5.6s"));
+                assert!(output.contains("host maximum shortfall: 1.23 GiB"));
+            }
         }
     }
 }

@@ -2,8 +2,8 @@
 desktop_reserve_gib = 2
 # Fallback for commands without a measured memory estimate in heavy.toml.
 default_job_gib = 4
-# Defaults to one job slot per logical CPU available to the service.
-# Uncomment to set a fixed slot limit.
+# Defaults to one concurrent job per logical CPU available to the scheduler.
+# Uncomment to set a fixed concurrency limit.
 # max_parallel = 8
 # Delay new work if tasks spend this percentage of time stalled on memory.
 memory_some_avg10_limit = 5

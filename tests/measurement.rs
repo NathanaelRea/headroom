@@ -1,6 +1,5 @@
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
     fs,
     os::unix::net::UnixStream,
     path::PathBuf,
@@ -90,40 +89,6 @@ fn eventually(mut condition: impl FnMut() -> bool) {
     }
 }
 
-fn python_record_keys(function: &str) -> BTreeSet<String> {
-    let script = r#"
-import ast, sys
-tree = ast.parse(open(sys.argv[1]).read())
-function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == sys.argv[2])
-save = next(node for node in ast.walk(function) if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name) and node.func.id == 'save_usage')
-print(' '.join(keyword.arg for keyword in save.args[0].keywords))
-"#;
-    let output = Command::new("python3")
-        .args([
-            "-c",
-            script,
-            concat!(env!("CARGO_MANIFEST_DIR"), "/headroom"),
-            function,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
-}
-
-fn record_keys(record: &Value) -> BTreeSet<String> {
-    record.as_object().unwrap().keys().cloned().collect()
-}
-
 #[test]
 fn history_timeline_and_quiet_measurement() {
     let instance = Instance::start();
@@ -144,15 +109,12 @@ fn history_timeline_and_quiet_measurement() {
     assert!(instance.hr(&["timeline"]).contains("Time observed"));
     instance.hr(&["cancel", id]);
     let canceled = &instance.json(&["history", "--json"])[0];
-    assert_eq!(
-        record_keys(canceled),
-        python_record_keys("save_canceled")
-            .into_iter()
-            .chain(["id".into()])
-            .collect()
-    );
+    assert_eq!(canceled["token"], id);
+    assert_eq!(canceled["id"].to_string(), id);
     assert_eq!(canceled["outcome"], "canceled_before_launch");
+    assert!(canceled["started"].is_null());
     assert!(canceled["exit_code"].is_null());
+    assert!(canceled["wait_seconds"].is_number());
     instance.hr(&["resume"]);
 
     let allocate_and_burn = r#"
@@ -170,11 +132,6 @@ assert child.poll() is None
     instance.hr(&["run", "--", "python3", "-c", allocate_and_burn]);
     let rows = instance.json(&["history", "--json"]);
     let row = rows.iter().find(|row| row["started"].is_number()).unwrap();
-    let expected = python_record_keys("worker")
-        .into_iter()
-        .chain(["id".into(), "service_result".into()])
-        .collect();
-    assert_eq!(record_keys(row), expected);
     assert_eq!(row["token"], row["id"].to_string());
     assert!(row["max_process_rss_bytes"].is_null());
     assert!(row["max_memory_shortfall_gib"].is_object());

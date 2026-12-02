@@ -1,7 +1,7 @@
 use crate::{exec::ResultRecord, paths::Paths, proto::Submission};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Serialize;
-use std::{error::Error, fs, path::Path};
+use std::error::Error;
 pub type Fallible<T> = Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Serialize)]
@@ -56,12 +56,6 @@ pub fn open(paths: &Paths) -> Fallible<Connection> {
             CREATE TABLE history (job_id INTEGER PRIMARY KEY REFERENCES jobs(id), record TEXT NOT NULL);
             INSERT INTO migrations VALUES (1);
         ")?;
-        if let Some(highest) = pueue_max(&paths.config)? {
-            migration.execute(
-                "INSERT INTO sqlite_sequence(name,seq) VALUES ('jobs',?)",
-                [highest],
-            )?;
-        }
     }
     if version < 2 {
         migration.execute_batch(
@@ -93,33 +87,17 @@ pub fn open(paths: &Paths) -> Fallible<Connection> {
     Ok(db)
 }
 
-fn pueue_max(config: &Path) -> Fallible<Option<i64>> {
-    fn read(path: &Path) -> Fallible<Option<serde_json::Value>> {
-        match fs::read(path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-    let Some(config) = read(&config.join("pueue.yml"))? else {
-        return Ok(None);
-    };
-    let Some(directory) = config["shared"]["pueue_directory"].as_str() else {
-        return Ok(None);
-    };
-    let Some(state) = read(&Path::new(directory).join("state.json"))? else {
-        return Ok(None);
-    };
-    Ok(state["tasks"]
-        .as_object()
-        .and_then(|tasks| tasks.keys().filter_map(|id| id.parse().ok()).max()))
-}
-
 pub fn read_only(paths: &Paths) -> Fallible<Connection> {
     Ok(Connection::open_with_flags(
         paths.database(),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?)
+}
+
+pub fn history_records(db: &Connection) -> rusqlite::Result<Vec<String>> {
+    db.prepare("SELECT record FROM history ORDER BY rowid")?
+        .query_map([], |row| row.get(0))?
+        .collect()
 }
 
 pub fn insert(db: &Connection, job: &Submission) -> Fallible<i64> {
