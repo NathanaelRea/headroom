@@ -26,7 +26,9 @@ Add `when_env` to a rule in `~/.config/headroom/heavy.toml` to require exact val
 
 Type `hr user` before launching an application or while it is busy. Headroom initially leaves half the machine's logical CPU capacity and a quarter of the currently available RAM for foreground work. Ordinary builds can still run if they fit. It samples processes owned by your user every two seconds for up to ten minutes, excluding Headroom and the T3 Code agent host’s cgroups. A process qualifies by consuming at least 75% of one logical CPU over a sample or growing its resident memory by 256 MiB. If several qualify, CPU use wins, followed by memory growth.
 
-Once it finds a match, discovery ends for that request. `hr status` shows the selected name, PID, CPU use and resident memory. The worker adjusts the batch CPU quota from observed CPU time. Available RAM already accounts for the application's resident pages, so admission reserves only its recent memory growth plus the usual desktop margin. A Linux pidfd wakes the watcher on process exit, and Headroom releases the reservation. A search that finds no match expires.
+Once it finds a match, discovery ends for that request. `hr status` shows the selected name, PID, CPU use and resident memory. The worker adjusts the batch CPU quota from observed CPU time. A Linux pidfd wakes the watcher on process exit, and Headroom releases the reservation. A search that finds no match expires.
+
+Available RAM already accounts for the application's current resident pages, so admission reserves only memory it may take back: the gap between its current resident memory and the higher of its five-minute peak and the request's initial budget, or its growth since the last sample if that is larger. This sits on top of the usual desktop margin.
 
 | Command | Effect |
 |---|---|
