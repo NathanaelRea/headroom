@@ -14,6 +14,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const GIB: i64 = 1024 * 1024 * 1024;
 const SAMPLE_MS: i32 = 2000;
+const RSS_WINDOW_SECONDS: f64 = 300.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Process {
@@ -32,6 +33,12 @@ pub struct Identity {
     pub start: u64,
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+struct RssSample {
+    timestamp: f64,
+    rss: i64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Observation {
@@ -39,6 +46,7 @@ pub struct Observation {
     pub sampled: Vec<String>,
     pub names: Vec<String>,
     pub rss: i64,
+    rss_history: Vec<RssSample>,
     pub cpu: f64,
     pub extra_ram: i64,
     pub provisional: bool,
@@ -445,12 +453,14 @@ pub fn refresh(
     };
     let mut state = Observation::default();
     let mut pending_ram = 0;
+    let mut floor_ram = 0;
     let mut growth = 0;
+    let mut continuing = false;
     let mut members = BTreeSet::new();
     let hz = source.ticks_per_second();
     for (path, request) in files {
         let id = request_id(&path);
-        state.sampled.push(id.clone());
+        continuing |= former.sampled.contains(&id);
         let p = if let Some(identity) = former.tracked.get(&id).copied().or(request.identity) {
             source
                 .process(identity.pid)?
@@ -458,7 +468,9 @@ pub fn refresh(
         } else if request.until.is_none_or(|until| now >= until) {
             None
         } else if candidate.is_none() {
+            state.sampled.push(id);
             pending_ram = pending_ram.max(request.initial_ram);
+            floor_ram = floor_ram.max(request.initial_ram);
             continue;
         } else {
             candidate.clone()
@@ -467,6 +479,8 @@ pub fn refresh(
             remove(&path)?;
             continue;
         };
+        state.sampled.push(id.clone());
+        floor_ram = floor_ram.max(request.initial_ram);
         state.tracked.insert(
             id,
             Identity {
@@ -490,7 +504,30 @@ pub fn refresh(
         }
         samples.insert(key, p);
     }
-    state.extra_ram = pending_ram.max(growth);
+    if !state.sampled.is_empty() {
+        // All-new request files can follow `hr user off` before the next sample.
+        if continuing {
+            state.rss_history = former.rss_history;
+            let window = now - RSS_WINDOW_SECONDS..=now;
+            state
+                .rss_history
+                .retain(|sample| window.contains(&sample.timestamp));
+        }
+        state.rss_history.push(RssSample {
+            timestamp: now,
+            rss: state.rss,
+        });
+    }
+    let recent_peak = state
+        .rss_history
+        .iter()
+        .map(|sample| sample.rss)
+        .max()
+        .unwrap_or(state.rss);
+    state.extra_ram = pending_ram
+        .max(growth)
+        .max(recent_peak.saturating_sub(state.rss))
+        .max(floor_ram.saturating_sub(state.rss));
     state.provisional = pending_ram != 0;
     atomic(&control.join("observed"), &state)?;
     Ok(samples)
@@ -502,12 +539,25 @@ pub fn reserved(control: &Path) -> io::Result<Option<Observation>> {
         return Ok(None);
     }
     let mut state = read::<Observation>(&control.join("observed"))?.unwrap_or_default();
+    let mut floor_ram = 0;
+    let mut pending_ram = None;
+    let mut continuing = false;
     for (path, request) in active {
-        if !state.sampled.contains(&request_id(&path)) {
-            state.provisional = true;
-            state.extra_ram = state.extra_ram.max(request.initial_ram);
+        floor_ram = floor_ram.max(request.initial_ram);
+        if state.sampled.contains(&request_id(&path)) {
+            continuing = true;
+        } else {
+            pending_ram = Some(pending_ram.unwrap_or(0).max(request.initial_ram));
         }
     }
+    if !continuing {
+        state = Observation::default();
+    }
+    state.provisional |= pending_ram.is_some();
+    state.extra_ram = state
+        .extra_ram
+        .max(pending_ram.unwrap_or(0))
+        .max(floor_ram.saturating_sub(state.rss));
     Ok(Some(state))
 }
 
@@ -821,6 +871,125 @@ mod tests {
         assert!(!state.provisional);
         assert_eq!(state.cpu, 1.5);
         assert_eq!(state.extra_ram, 4096);
+    }
+
+    fn reserve_process(control: &Path, rss: i64, initial_ram: i64) -> Source {
+        let source = Source {
+            process: Some(Process {
+                pid: 123,
+                start: 55,
+                ticks: 100,
+                rss,
+                name: "renderer".into(),
+            }),
+            ..Default::default()
+        };
+        submit_with(
+            control,
+            &["--pid".into(), "123".into()],
+            || Ok(()),
+            &source,
+            || 10.0,
+            || Ok(4 * initial_ram),
+        )
+        .unwrap();
+        source
+    }
+
+    #[test]
+    fn rss_drop_reserves_the_gap_to_the_recent_peak() {
+        let tmp = Temp::new();
+        let mut source = reserve_process(&tmp.0, 8 * GIB, GIB);
+        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source, BATCH).unwrap();
+        source.process.as_mut().unwrap().rss = 2 * GIB;
+        let current = refresh(&tmp.0, 12.0, &prior, 2.0, &source, BATCH).unwrap();
+        refresh(&tmp.0, 14.0, &current, 2.0, &source, BATCH).unwrap();
+        let state = reserved(&tmp.0).unwrap().unwrap();
+        assert_eq!(state.rss, 2 * GIB);
+        assert_eq!(state.extra_ram, 6 * GIB);
+        assert!(!state.provisional);
+    }
+
+    #[test]
+    fn rss_peak_expires_after_five_minutes() {
+        let tmp = Temp::new();
+        let mut source = reserve_process(&tmp.0, 8 * GIB, GIB);
+        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source, BATCH).unwrap();
+        source.process.as_mut().unwrap().rss = 2 * GIB;
+        let current = refresh(&tmp.0, 310.0, &prior, 300.0, &source, BATCH).unwrap();
+        assert_eq!(reserved(&tmp.0).unwrap().unwrap().extra_ram, 6 * GIB);
+        refresh(&tmp.0, 312.0, &current, 2.0, &source, BATCH).unwrap();
+        let state = reserved(&tmp.0).unwrap().unwrap();
+        assert_eq!(state.extra_ram, 0);
+        assert_eq!(state.rss_history.len(), 2);
+    }
+
+    #[test]
+    fn initial_ram_remains_a_floor_after_sampling() {
+        let tmp = Temp::new();
+        let mut source = reserve_process(&tmp.0, 2 * GIB, 6 * GIB);
+        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source, BATCH).unwrap();
+        let state = reserved(&tmp.0).unwrap().unwrap();
+        assert_eq!(state.extra_ram, 6 * GIB);
+        assert!(state.provisional);
+
+        let current = refresh(&tmp.0, 12.0, &prior, 2.0, &source, BATCH).unwrap();
+        let state = reserved(&tmp.0).unwrap().unwrap();
+        assert!(!state.provisional);
+        assert_eq!(state.extra_ram, 4 * GIB);
+
+        let observed = tmp.0.join("observed");
+        let mut legacy: serde_json::Value = read(&observed).unwrap().unwrap();
+        legacy.as_object_mut().unwrap().remove("rss_history");
+        legacy["extra_ram"] = 0.into();
+        atomic(&observed, &legacy).unwrap();
+        assert_eq!(reserved(&tmp.0).unwrap().unwrap().extra_ram, 4 * GIB);
+
+        source.process.as_mut().unwrap().rss = 7 * GIB;
+        let grown = refresh(&tmp.0, 14.0, &current, 2.0, &source, BATCH).unwrap();
+        assert_eq!(reserved(&tmp.0).unwrap().unwrap().extra_ram, 5 * GIB);
+        refresh(&tmp.0, 16.0, &grown, 2.0, &source, BATCH).unwrap();
+        assert_eq!(reserved(&tmp.0).unwrap().unwrap().extra_ram, 0);
+    }
+
+    #[test]
+    fn rss_history_clears_when_the_reservation_ends() {
+        let tmp = Temp::new();
+        let source = reserve_process(&tmp.0, 8 * GIB, GIB);
+        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source, BATCH).unwrap();
+        refresh(&tmp.0, 12.0, &prior, 2.0, &Source::default(), BATCH).unwrap();
+        assert!(reserved(&tmp.0).unwrap().is_none());
+        let state: Observation = read(&tmp.0.join("observed")).unwrap().unwrap();
+        assert!(state.rss_history.is_empty());
+
+        let source = reserve_process(&tmp.0, 2 * GIB, GIB);
+        refresh(&tmp.0, 14.0, &Samples::new(), 2.0, &source, BATCH).unwrap();
+        assert_eq!(reserved(&tmp.0).unwrap().unwrap().extra_ram, GIB);
+    }
+
+    #[test]
+    fn replacement_reservation_starts_fresh_without_an_idle_sample() {
+        let tmp = Temp::new();
+        let source = reserve_process(&tmp.0, 8 * GIB, GIB);
+        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source, BATCH).unwrap();
+        submit_with(
+            &tmp.0,
+            &["off".into()],
+            || Ok(()),
+            &source,
+            || 11.0,
+            || Ok(4 * GIB),
+        )
+        .unwrap();
+
+        let source = reserve_process(&tmp.0, 2 * GIB, GIB);
+        let state = reserved(&tmp.0).unwrap().unwrap();
+        assert!(state.provisional);
+        assert_eq!(state.extra_ram, GIB);
+        assert_eq!(state.rss, 0);
+
+        refresh(&tmp.0, 12.0, &prior, 2.0, &source, BATCH).unwrap();
+        assert_eq!(reserved(&tmp.0).unwrap().unwrap().extra_ram, 0);
     }
 
     #[test]
