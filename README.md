@@ -14,7 +14,7 @@ Requires x86-64 Linux, a Rust toolchain with Cargo, cgroup v2, and a systemd use
 ./install.sh
 ```
 
-Keep the checkout in place. Put `~/.local/bin` first in your agent’s PATH so Headroom can catch the commands you list in `~/.config/headroom/heavy.toml`. Run `hr shims` after adding a new program. [Example rules](heavy.example.toml)
+Keep the checkout in place. Re-running the installer restarts an active scheduler. If you rebuild the installed binary directly, the scheduler switches to it when idle. Running jobs keep their own systemd units. Put `~/.local/bin` first in your agent’s PATH so Headroom can catch the commands you list in `~/.config/headroom/heavy.toml`. Run `hr shims` after adding a new program. [Example rules](heavy.example.toml)
 
 ## Use
 

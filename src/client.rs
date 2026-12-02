@@ -16,7 +16,7 @@ use crate::{
     config, control, daemon,
     db::{self, Fallible},
     exec,
-    paths::Paths,
+    paths::{Executable, Paths},
     proto::{self, Payload, Request, Response, Submission},
     status::{self, HistoryFormat},
     timeline, user_work,
@@ -81,12 +81,6 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
                 status::show_live(&paths, id, all)?;
             } else {
                 status::show(&paths, id, all)?;
-                if let Some(id) = id {
-                    let db = db::read_only(&paths)?;
-                    if let Some(message) = db::job(&db, id)?.and_then(|job| job.error_message) {
-                        println!("       {message}");
-                    }
-                }
             }
         }
         ["history", options @ ..] => return history(&paths, options),
@@ -438,12 +432,14 @@ fn nested(paths: &Paths) -> bool {
 fn shim(paths: &Paths, name: &str, args: &[&str]) -> Fallible<i32> {
     let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
     let shim = shim_path();
+    let executable;
     let shim = if shim.exists() {
-        shim
+        shim.as_path()
     } else {
-        env::current_exe()?
+        executable = Executable::current()?;
+        executable.path()
     };
-    let real = config::real_program(name, &path, &shim)?;
+    let real = config::real_program(name, &path, shim)?;
     let mut argv = vec![name.to_owned()];
     argv.extend(args.iter().map(|arg| (*arg).to_owned()));
     let environment = caller_env();

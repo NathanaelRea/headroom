@@ -1,7 +1,7 @@
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
@@ -52,13 +52,21 @@ impl Instance {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(HR);
+        self.command_at(Path::new(HR))
+    }
+
+    fn command_at(&self, binary: &Path) -> Command {
+        let mut cmd = Command::new(binary);
         cmd.envs(self.environment());
         cmd
     }
 
     fn start(&mut self) {
-        self.daemon = Some(self.command().arg("_daemon").spawn().unwrap());
+        self.start_at(Path::new(HR));
+    }
+
+    fn start_at(&mut self, binary: &Path) {
+        self.daemon = Some(self.command_at(binary).arg("_daemon").spawn().unwrap());
         eventually(|| self.root.join("run/sock").exists());
     }
 
@@ -123,6 +131,35 @@ fn hold_blocks_until_resume() {
     assert_eq!(instance.wait(&id, "0.2").status.code(), Some(124));
     success(instance.run(&["resume"]));
     success(instance.wait(&id, "10"));
+}
+
+#[test]
+fn status_reports_launch_failure_until_another_launch_succeeds() {
+    let mut instance = Instance::new();
+    let binary = instance.root.join("hr");
+    let original = instance.root.join("hr.saved");
+    fs::copy(HR, &binary).unwrap();
+    instance.start_at(&binary);
+    fs::rename(&binary, &original).unwrap();
+
+    let failed = instance.submit();
+    assert_eq!(instance.wait(&failed, "10").status.code(), Some(1));
+    let status = success(instance.run(&["status"]));
+    let reason = format!("headroom executable {}: No such file", binary.display());
+    assert!(status.contains(&format!("Admission: broken — last launch failed: {reason}")));
+    assert!(status.lines().any(|line| {
+        line.starts_with(&format!("#{failed} "))
+            && line.contains("Failed to start")
+            && line.contains(&reason)
+    }));
+    let detail = success(instance.run(&["status", &failed]));
+    assert!(detail.contains("Failed to start") && detail.contains(&format!("\n       {reason}")));
+
+    fs::rename(&original, &binary).unwrap();
+    success(instance.wait(&instance.submit(), "10"));
+    let status = success(instance.run(&["status"]));
+    assert!(status.contains("Admission: open"));
+    assert!(status.contains("Failed to start") && status.contains(&reason));
 }
 
 #[test]
@@ -230,6 +267,17 @@ fn shell_shim_passes_through_outside_agents_and_inside_jobs() {
             .unwrap();
         assert_eq!(success(output), "real <a b>\n");
     }
+
+    fs::remove_file(shims.join("fakeprog")).unwrap();
+    symlink(HR, shims.join("fakeprog")).unwrap();
+    let output = Command::new(shims.join("fakeprog"))
+        .envs(instance.environment())
+        .env("HEADROOM_SHIM_PATH", instance.root.join("missing-shim"))
+        .env("PATH", std::env::join_paths([shims, real]).unwrap())
+        .args(["_shim", "fakeprog", "a b"])
+        .output()
+        .unwrap();
+    assert_eq!(success(output), "real <a b>\n");
 }
 
 #[test]
