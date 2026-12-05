@@ -17,7 +17,7 @@ pub struct HostSnapshot {
     pub memory_some_avg10: f64,
     pub cpus: CpuSample,
     pub batch_used_bytes: u64,
-    pub batch_memory_current: u64,
+    pub batch_non_file_bytes: u64,
     pub cgroups: Vec<CgroupMemory>,
 }
 
@@ -41,7 +41,7 @@ impl HostSnapshot {
     ) -> io::Result<(Self, CpuTicks)> {
         let data = fs::read_to_string(proc_root.join("stat"))?;
         let (mem_total_bytes, mem_available_bytes) = host_memory(proc_root)?;
-        let (batch_memory_current, batch_used_bytes, cgroups) = cgroup_memory(cgroup_root, batch)?;
+        let (batch_non_file_bytes, batch_used_bytes, cgroups) = cgroup_memory(cgroup_root, batch)?;
         Ok((
             Self {
                 mem_total_bytes,
@@ -49,7 +49,7 @@ impl HostSnapshot {
                 memory_some_avg10: memory_pressure(proc_root)?,
                 cpus: parse_cpu_sample(&data)?,
                 batch_used_bytes,
-                batch_memory_current,
+                batch_non_file_bytes,
                 cgroups,
             },
             parse_host_ticks(&data)?,
@@ -161,8 +161,12 @@ fn cgroup_usage(group: &Path) -> io::Result<(u64, u64)> {
         "memory.current",
     )?;
     let stats = fs::read_to_string(group.join("memory.stat"))?;
+    let file = number(keyed(&stats, "file"), "file")?;
     let inactive_file = number(keyed(&stats, "inactive_file"), "inactive_file")?;
-    Ok((current, current.saturating_sub(inactive_file)))
+    Ok((
+        current.saturating_sub(file),
+        current.saturating_sub(inactive_file),
+    ))
 }
 
 fn limit(group: &Path, name: &str) -> io::Result<Option<u64>> {
@@ -186,13 +190,13 @@ fn cgroup_memory(root: &Path, batch: &Path) -> io::Result<(u64, u64, Vec<CgroupM
         return Err(invalid("batch cgroup path"));
     }
     let mut chain = Vec::new();
-    let mut batch_current = 0;
+    let mut batch_non_file = 0;
     let mut batch_used = 0;
     for group in batch.ancestors().take_while(|group| *group != root) {
         let sample = || -> io::Result<(u64, CgroupMemory)> {
-            let (current, used_bytes) = cgroup_usage(group)?;
+            let (non_file_bytes, used_bytes) = cgroup_usage(group)?;
             Ok((
-                current,
+                non_file_bytes,
                 CgroupMemory {
                     name: group
                         .file_name()
@@ -206,9 +210,9 @@ fn cgroup_memory(root: &Path, batch: &Path) -> io::Result<(u64, u64, Vec<CgroupM
             ))
         };
         match sample() {
-            Ok((current, memory)) => {
+            Ok((non_file_bytes, memory)) => {
                 if group == batch {
-                    batch_current = current;
+                    batch_non_file = non_file_bytes;
                     batch_used = memory.used_bytes;
                 }
                 chain.push(memory);
@@ -218,7 +222,7 @@ fn cgroup_memory(root: &Path, batch: &Path) -> io::Result<(u64, u64, Vec<CgroupM
             Err(error) => return Err(error),
         }
     }
-    Ok((batch_current, batch_used, chain))
+    Ok((batch_non_file, batch_used, chain))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,7 +463,7 @@ mod tests {
                 "cpu 1 2 3 4 5 6 7 8 100 200\ncpu4 1 2 3 4 5 6 7 8\n",
             ),
             (parent.join("memory.current"), "150\n"),
-            (parent.join("memory.stat"), "inactive_file 50\n"),
+            (parent.join("memory.stat"), "file 80\ninactive_file 50\n"),
             (parent.join("memory.max"), "200\n"),
             (parent.join("memory.high"), "max\n"),
             (parent.join("cpu.stat"), "usage_usec 12\nnr_throttled 2\n"),
@@ -473,6 +477,7 @@ mod tests {
         assert_eq!(snapshot.memory_some_avg10, 2.5);
         assert_eq!(snapshot.cpus, BTreeMap::from([(4, (36, 9))]));
         assert_eq!(host_ticks(&proc_root).unwrap(), (36, 9));
+        assert_eq!(snapshot.batch_non_file_bytes, 0);
         assert_eq!(snapshot.batch_used_bytes, 0);
         assert_eq!(snapshot.cgroups.len(), 1);
         let ancestor = &snapshot.cgroups[0];
@@ -491,6 +496,10 @@ mod tests {
             parse_siblings("00000001,00000010\n"),
             Some(BTreeSet::from([4, 32]))
         );
+        let snapshot = HostSnapshot::read(&proc_root, &cgroup_root, &parent).unwrap();
+        assert_eq!(snapshot.batch_non_file_bytes, 70);
+        assert_eq!(snapshot.batch_used_bytes, 100);
+        assert_eq!(cgroup_used(&parent).unwrap(), 100);
         fs::remove_dir_all(dir).unwrap();
     }
 

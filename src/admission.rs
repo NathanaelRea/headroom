@@ -288,10 +288,11 @@ impl OutsideUsage {
         tolerance: f64,
         window_seconds: f64,
     ) {
+        // MemAvailable already includes most reclaimable file cache.
         let outside_memory = host
             .mem_total_bytes
             .saturating_sub(host.mem_available_bytes)
-            .saturating_sub(host.batch_memory_current);
+            .saturating_sub(host.batch_non_file_bytes);
         self.memory.push_back((now, outside_memory));
         while self
             .memory
@@ -796,14 +797,14 @@ mod tests {
         let mut usage = OutsideUsage::default();
         let mut host = HostSnapshot {
             mem_total_bytes: 32 << 30,
-            mem_available_bytes: 20 << 30,
-            batch_used_bytes: 1 << 30,
-            batch_memory_current: 3 << 30,
+            mem_available_bytes: 15 << 30,
+            batch_used_bytes: 3 << 30,
+            batch_non_file_bytes: 3 << 30,
             ..HostSnapshot::default()
         };
         usage.observe(0., &host, None, 1.5, 20.);
         assert_eq!(usage.resources.memory_growth, 0);
-        host.batch_memory_current = 8 << 30;
+        host.mem_available_bytes = 20 << 30;
         usage.observe(300., &host, None, 1.5, 20.);
         assert_eq!(usage.resources.memory_growth, 5 << 30);
         let mut config = Config::default();
@@ -825,6 +826,38 @@ mod tests {
         usage.observe(302., &host, None, 1.5, 20.);
         assert_eq!(usage.resources.memory_growth, 0);
         assert!(required(&Config::default(), usage.resources.memory_growth).is_none());
+    }
+
+    #[test]
+    fn large_batch_file_cache_does_not_hide_outside_memory_growth() {
+        let mut usage = OutsideUsage::default();
+        let mut host = HostSnapshot {
+            mem_total_bytes: 32 << 30,
+            mem_available_bytes: 25 << 30,
+            // The batch holds 3 GiB of non-file memory and 15 GiB of file cache,
+            // including 6 GiB of inactive file cache.
+            batch_used_bytes: 12 << 30,
+            batch_non_file_bytes: 3 << 30,
+            ..HostSnapshot::default()
+        };
+        usage.observe(0., &host, None, 1.5, 20.);
+        host.mem_available_bytes = 20 << 30;
+        usage.observe(10., &host, None, 1.5, 20.);
+        host.mem_available_bytes = 25 << 30;
+        usage.observe(20., &host, None, 1.5, 20.);
+
+        assert_eq!(usage.resources.memory_growth, 5 << 30);
+        let reason = memory_reason(
+            &Config::default(),
+            &host,
+            22.,
+            usage.resources.memory_growth,
+            0,
+            0.,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reason.shortfall_gib, Some(2.));
     }
 
     #[test]
