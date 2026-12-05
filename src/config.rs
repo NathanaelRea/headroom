@@ -26,7 +26,9 @@ pub const BASE_ENV: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    pub desktop_reserve_gib: f64,
+    pub desktop_reserve_floor_gib: f64,
+    pub outside_cpu_tolerance: f64,
+    pub outside_cpu_window_seconds: f64,
     pub default_job_gib: f64,
     pub memory_some_avg10_limit: f64,
     pub quiet_seconds: f64,
@@ -41,7 +43,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            desktop_reserve_gib: 2.0,
+            desktop_reserve_floor_gib: 1.0,
+            outside_cpu_tolerance: 1.5,
+            outside_cpu_window_seconds: 20.0,
             default_job_gib: 4.0,
             memory_some_avg10_limit: 5.0,
             quiet_seconds: 10.0,
@@ -64,17 +68,26 @@ fn table(text: &str) -> io::Result<Table> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-fn positive(value: &Value) -> io::Result<f64> {
-    let number = match value {
+fn numeric(value: &Value) -> Option<f64> {
+    match value {
         Value::Float(n) => Some(*n),
         Value::Integer(n) => Some(*n as f64),
         Value::Boolean(n) => Some(u8::from(*n).into()),
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
-    };
-    number
+    }
+}
+
+fn positive(value: &Value) -> io::Result<f64> {
+    numeric(value)
         .filter(|n| n.is_finite() && *n > 0.0)
         .ok_or_else(|| invalid("expected a positive finite number"))
+}
+
+fn nonnegative(value: &Value) -> io::Result<f64> {
+    numeric(value)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .ok_or_else(|| invalid("expected a nonnegative finite number"))
 }
 
 fn strings(value: &Value) -> Option<Vec<String>> {
@@ -92,10 +105,17 @@ pub fn config(directory: &Path) -> io::Result<Config> {
         cfg.forward_env = strings(&value)
             .ok_or_else(|| invalid("forward_env must be a list of variable names"))?;
     }
+    let legacy_floor = raw.remove("desktop_reserve_gib");
+    if let Some(value) = raw.remove("desktop_reserve_floor_gib").or(legacy_floor) {
+        cfg.desktop_reserve_floor_gib = nonnegative(&value)?;
+    }
+    if let Some(value) = raw.remove("outside_cpu_tolerance") {
+        cfg.outside_cpu_tolerance = nonnegative(&value)?;
+    }
     for (key, value) in raw {
         let number = positive(&value)?;
         match key.as_str() {
-            "desktop_reserve_gib" => cfg.desktop_reserve_gib = number,
+            "outside_cpu_window_seconds" => cfg.outside_cpu_window_seconds = number,
             "default_job_gib" => cfg.default_job_gib = number,
             "memory_some_avg10_limit" => cfg.memory_some_avg10_limit = number,
             "quiet_seconds" => cfg.quiet_seconds = number,

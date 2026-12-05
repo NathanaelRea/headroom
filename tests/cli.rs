@@ -134,6 +134,63 @@ fn hold_blocks_until_resume() {
 }
 
 #[test]
+fn timed_user_reservation_holds_admission_and_throttles_running_jobs() {
+    let mut instance = Instance::new();
+    let config = instance.root.join("config/config.toml");
+    let contents = fs::read_to_string(&config).unwrap();
+    fs::write(
+        config,
+        format!("{contents}outside_cpu_tolerance = 100000\n"),
+    )
+    .unwrap();
+    instance.start();
+    let running = success(instance.run(&["--", "/bin/sleep", "60"]));
+    let running = running.trim();
+    eventually(|| success(instance.run(&["status", running])).contains("Executing"));
+
+    let slice = format!("background-headroom{}.slice", instance.name);
+    let group = success(
+        Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "--property=ControlGroup",
+                "--value",
+                &slice,
+            ])
+            .output()
+            .unwrap(),
+    );
+    let quota = Path::new("/sys/fs/cgroup")
+        .join(group.trim().trim_start_matches('/'))
+        .join("cpu.max");
+    let original = fs::read_to_string(&quota).unwrap();
+    let (_, period) = original.trim().split_once(' ').unwrap();
+    let one_cpu = format!("{period} {period}");
+
+    success(instance.run(&["user", "4s"]));
+    let queued = instance.submit();
+    eventually(|| {
+        let status = success(instance.run(&["status"]));
+        status.contains("remaining")
+            && status.contains("workstation reserved for user")
+            && fs::read_to_string(&quota).unwrap().trim() == one_cpu
+    });
+    assert_eq!(instance.wait(running, "0.2").status.code(), Some(124));
+    assert_eq!(instance.wait(&queued, "0.2").status.code(), Some(124));
+    success(instance.wait(&queued, "10"));
+    assert_eq!(fs::read_to_string(&quota).unwrap(), original);
+
+    success(instance.run(&["user"]));
+    let queued = instance.submit();
+    assert_eq!(instance.wait(&queued, "0.2").status.code(), Some(124));
+    success(instance.run(&["user", "off"]));
+    success(instance.wait(&queued, "10"));
+    assert_eq!(fs::read_to_string(quota).unwrap(), original);
+    success(instance.run(&["cancel", running]));
+}
+
+#[test]
 fn status_reports_launch_failure_until_another_launch_succeeds() {
     let mut instance = Instance::new();
     let binary = instance.root.join("hr");

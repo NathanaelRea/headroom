@@ -261,10 +261,15 @@ pub fn render_status(
             display.color,
         );
         &broken
-    } else if admission_reason.is_empty() {
-        "open"
-    } else {
+    } else if !admission_reason.is_empty() {
         admission_reason
+    } else if reservation
+        .as_ref()
+        .is_some_and(|state| state.hold_until.is_some())
+    {
+        "reserved for user"
+    } else {
+        "open"
     };
     if let Some(used) = batch_used_bytes {
         let used = *used as f64;
@@ -291,6 +296,18 @@ pub fn render_status(
         )?;
     }
     if let Some(reservation) = reservation {
+        if let Some(until) = reservation.hold_until {
+            let seconds = (until - *now).ceil() as u64;
+            let remaining = if seconds >= 60 {
+                format!("{}m {:02}s", seconds / 60, seconds % 60)
+            } else {
+                format!("{seconds}s")
+            };
+            writeln!(
+                out,
+                "User reservation: {remaining} remaining | batch limited to 1 CPU"
+            )?;
+        }
         let names = if reservation.names.is_empty() {
             "awaiting process sample".into()
         } else {
@@ -303,7 +320,7 @@ pub fn render_status(
                 general(*affinity_cpus as f64 / 2.0),
                 reservation.extra_ram as f64 / GIB
             )?;
-        } else {
+        } else if !reservation.names.is_empty() {
             writeln!(
                 out,
                 "User process: {names} | {:.1} CPUs, {:.2} GiB RSS",
@@ -609,15 +626,14 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
             finished: row.get(14)?,
         });
     }
+    let now = host::wall_time();
     Ok(StatusSnapshot {
         rows: jobs,
-        now: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs_f64(),
+        now,
         host_memory: host::host_memory(Path::new("/proc")).ok(),
         batch_used_bytes: host::cgroup_used(&batch).ok(),
         admission_reason: control::hold_reason(&paths.control)?.into(),
-        reservation: user_work::reserved(&paths.control)?,
+        reservation: user_work::reserved(&paths.control, now)?,
         affinity_cpus: host::sched_getaffinity(0)?.len(),
     })
 }

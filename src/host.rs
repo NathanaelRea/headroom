@@ -17,6 +17,7 @@ pub struct HostSnapshot {
     pub memory_some_avg10: f64,
     pub cpus: CpuSample,
     pub batch_used_bytes: u64,
+    pub batch_memory_current: u64,
     pub cgroups: Vec<CgroupMemory>,
 }
 
@@ -40,7 +41,7 @@ impl HostSnapshot {
     ) -> io::Result<(Self, CpuTicks)> {
         let data = fs::read_to_string(proc_root.join("stat"))?;
         let (mem_total_bytes, mem_available_bytes) = host_memory(proc_root)?;
-        let (batch_used_bytes, cgroups) = cgroup_memory(cgroup_root, batch)?;
+        let (batch_memory_current, batch_used_bytes, cgroups) = cgroup_memory(cgroup_root, batch)?;
         Ok((
             Self {
                 mem_total_bytes,
@@ -48,6 +49,7 @@ impl HostSnapshot {
                 memory_some_avg10: memory_pressure(proc_root)?,
                 cpus: parse_cpu_sample(&data)?,
                 batch_used_bytes,
+                batch_memory_current,
                 cgroups,
             },
             parse_host_ticks(&data)?,
@@ -150,12 +152,17 @@ fn keyed<'a>(data: &'a str, key: &str) -> Option<&'a str> {
 }
 
 pub fn cgroup_used(group: &Path) -> io::Result<u64> {
+    Ok(cgroup_usage(group)?.1)
+}
+
+fn cgroup_usage(group: &Path) -> io::Result<(u64, u64)> {
     let current = number::<u64>(
         Some(fs::read_to_string(group.join("memory.current"))?.trim()),
         "memory.current",
     )?;
     let stats = fs::read_to_string(group.join("memory.stat"))?;
-    Ok(current.saturating_sub(number(keyed(&stats, "inactive_file"), "inactive_file")?))
+    let inactive_file = number(keyed(&stats, "inactive_file"), "inactive_file")?;
+    Ok((current, current.saturating_sub(inactive_file)))
 }
 
 fn limit(group: &Path, name: &str) -> io::Result<Option<u64>> {
@@ -168,7 +175,7 @@ fn limit(group: &Path, name: &str) -> io::Result<Option<u64>> {
 
 /// Return actual batch usage (zero if absent) and the nearest existing ancestor chain,
 /// ordered from the batch toward the cgroup v2 mount and excluding the mount itself.
-pub fn cgroup_memory(root: &Path, batch: &Path) -> io::Result<(u64, Vec<CgroupMemory>)> {
+fn cgroup_memory(root: &Path, batch: &Path) -> io::Result<(u64, u64, Vec<CgroupMemory>)> {
     let relative = batch
         .strip_prefix(root)
         .map_err(|_| invalid("batch cgroup path"))?;
@@ -179,23 +186,29 @@ pub fn cgroup_memory(root: &Path, batch: &Path) -> io::Result<(u64, Vec<CgroupMe
         return Err(invalid("batch cgroup path"));
     }
     let mut chain = Vec::new();
+    let mut batch_current = 0;
     let mut batch_used = 0;
     for group in batch.ancestors().take_while(|group| *group != root) {
-        let sample = || -> io::Result<CgroupMemory> {
-            Ok(CgroupMemory {
-                name: group
-                    .file_name()
-                    .ok_or_else(|| invalid("cgroup name"))?
-                    .to_string_lossy()
-                    .into_owned(),
-                used_bytes: cgroup_used(group)?,
-                memory_max: limit(group, "memory.max")?,
-                memory_high: limit(group, "memory.high")?,
-            })
+        let sample = || -> io::Result<(u64, CgroupMemory)> {
+            let (current, used_bytes) = cgroup_usage(group)?;
+            Ok((
+                current,
+                CgroupMemory {
+                    name: group
+                        .file_name()
+                        .ok_or_else(|| invalid("cgroup name"))?
+                        .to_string_lossy()
+                        .into_owned(),
+                    used_bytes,
+                    memory_max: limit(group, "memory.max")?,
+                    memory_high: limit(group, "memory.high")?,
+                },
+            ))
         };
         match sample() {
-            Ok(memory) => {
+            Ok((current, memory)) => {
                 if group == batch {
+                    batch_current = current;
                     batch_used = memory.used_bytes;
                 }
                 chain.push(memory);
@@ -205,7 +218,7 @@ pub fn cgroup_memory(root: &Path, batch: &Path) -> io::Result<(u64, Vec<CgroupMe
             Err(error) => return Err(error),
         }
     }
-    Ok((batch_used, chain))
+    Ok((batch_current, batch_used, chain))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
