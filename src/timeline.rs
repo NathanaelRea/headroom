@@ -21,6 +21,8 @@ pub struct SchedulerState {
     pub would_admit: Option<bool>,
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_memory_gib: Option<f64>,
@@ -135,7 +137,10 @@ pub fn render(
                     .as_str()
                     .filter(|reason| !reason.is_empty())
                     .unwrap_or("unspecified");
-                let reason = if reason.contains("GiB available;") {
+                let reason = if state.get("reason_category").value().as_str() == Some("outside_cpu")
+                {
+                    "outside_cpu"
+                } else if reason.contains("GiB available;") {
                     "host memory"
                 } else if let Some((_, limit)) = reason.split_once(" GiB under ") {
                     limit

@@ -26,24 +26,22 @@ Add `when_env` to a rule in `~/.config/headroom/heavy.toml` to require exact val
 
 ## Using the workstation
 
-Type `hr user` before launching an application or while it is busy. Headroom initially leaves half the machine's logical CPU capacity and a quarter of the currently available RAM for foreground work. Ordinary builds can still run if they fit. It samples processes owned by your user every two seconds for up to ten minutes, excluding Headroom and the T3 Code agent host’s cgroups. A process qualifies by consuming at least 75% of one logical CPU over a sample or growing its resident memory by 256 MiB. If several qualify, CPU use wins, followed by memory growth.
+Headroom measures outside CPU and RAM use automatically, including commands run directly. Sustained CPU load outside the batch slice reduces both job concurrency and the batch CPU quota. The RAM reserve adapts to recent outside usage.
 
-Once it finds a match, discovery ends for that request. `hr status` shows the selected name, PID, CPU use and resident memory. The worker adjusts the batch CPU quota from observed CPU time. A Linux pidfd wakes the watcher on process exit, and Headroom releases the reservation. A search that finds no match expires.
-
-Available RAM already accounts for the application's current resident pages, so admission reserves only memory it may take back: the gap between its current resident memory and the higher of its five-minute peak and the request's initial budget, or its growth since the last sample if that is larger. This sits on top of the usual desktop margin.
+Use `hr user` before starting a game or other demanding task. It holds all new admissions and limits running jobs to one CPU across the batch slice. Running jobs keep running and retain their RAM. `hr status` shows the remaining time.
 
 | Command | Effect |
 |---|---|
-| `hr user` | Discover busy processes for ten minutes. |
-| `hr user 30s` | Set the discovery window for this request. |
-| `hr user --pid 12345` | Track an already running process directly, including an idle one. |
+| `hr user` | Reserve the workstation for 30 minutes. |
+| `hr user 1h` | Reserve it for a custom duration. Suffixes are `s`, `m`, and `h`. Bare numbers are minutes. |
+| `hr user --pid 12345` | Track a running process until it exits. |
 | `hr user -- blender scene.blend` | Launch and track this process until it exits. |
 | `hr user off` | Release all user reservations early. |
-| `hr foreground -- COMMAND` | Hold new queued jobs completely for the command's lifetime. |
+| `hr foreground -- COMMAND` | Hold new queued jobs for the command's lifetime. |
 
-CPU use is measured in logical CPU-equivalents. Quotas apply to the batch slice, including already running jobs. Quiet benchmarks wait for active reservations. Each request tracks one process including its threads. Multiple requests for the same process share its usage measurement. A large idle process may show little activity during discovery. Use `--pid` or launch through `hr user --` when you know the target.
+Explicit tracking gives the process an initial budget of half the CPUs and a quarter of available RAM while it gathers usage samples. It then adjusts the batch CPU quota from observed CPU time, subject to the automatic limit, and reserves extra RAM for recent RSS growth or a return to its five-minute peak or initial budget. Quiet benchmarks wait for active reservations. Each request tracks one process including its threads. Multiple requests for the same process share a usage measurement. Headroom checks PID and kernel start time together to handle PID reuse.
 
-For Steam, use `"$HOME/.local/bin/hr" user -- %command%` as a title's launch option. Track a process that stays alive for the activity. If a launcher immediately hands off and exits, use discovery or the actual process PID. Process tracking checks PID and kernel start time together to handle PID reuse.
+For Steam, use `"$HOME/.local/bin/hr" user -- %command%` as a title's launch option. If a launcher hands off and exits, track the PID of the process that stays alive.
 
 ## Submit explicitly
 
@@ -74,8 +72,20 @@ Poll status with the returned ID across command timeouts. `wait` returns the job
 
 - `headroom foreground -- COMMAND …` starts any user-selected command immediately and holds queued work until that command exits. For example, `headroom foreground -- blender scene.blend` reserves the workstation while Blender is open. Wrap the process that stays alive for the task. Multiple foreground tasks may overlap. Queued work can resume once all of them exit.
 - `headroom hold` and `headroom resume` toggle a separate manual hold. A foreground task or manual hold delays even previously queued jobs. An already admitted job continues and retains its RAM. To release that RAM, cancel the active job.
-- The scheduler defaults to one concurrent job per logical CPU in its affinity mask. Set `max_parallel` in your local config to use a fixed limit. Before each launch, the scheduler checks host MemAvailable, ancestor cgroup headroom, host memory pressure, and the estimated memory that admitted jobs have yet to allocate. The example config starts with a 4 GiB job estimate and a 2 GiB desktop reserve. The batch slice defaults to 95% of physical RAM. Set a machine-specific ceiling with `systemctl --user edit background-headroom.slice` by adding `MemoryMax=` under `[Slice]`. Unexpected allocations can still cause a kill.
+- The scheduler defaults to one concurrent job per logical CPU in its affinity mask. Set `max_parallel` in your local config to use an explicit cap. Sustained outside CPU use can lower the limit further, down to one job. Before each launch, the scheduler checks host MemAvailable, ancestor cgroup headroom, host memory pressure, and the estimated memory that admitted jobs have yet to allocate. The example config starts with a 4 GiB job estimate. The batch slice defaults to 95% of physical RAM. Set a machine-specific ceiling with `systemctl --user edit background-headroom.slice` by adding `MemoryMax=` under `[Slice]`. Unexpected allocations can still cause a kill.
 - A quiet job waits for running jobs to finish. While it waits or runs, later jobs wait behind it, so it gets the machine to itself. Status displays each job’s reason. Cancel a waiting quiet job to let later work pass. The scheduler owns detached submissions after accepting them, so they survive the agent or terminal exiting. A manual hold persists until resumed or the user runtime directory is cleared.
+
+### Automatic CPU and RAM limits
+
+The scheduler samples host CPU activity and subtracts CPU time charged to the batch slice over the same interval. It smooths the result and subtracts sustained use above the tolerance from the CPUs available to the batch. The admission limit rounds down to whole jobs. Brief bursts leave capacity alone. The quota adjusts as smoothed load changes and returns to its configured value when outside load drops.
+
+Outside RAM use is host used memory minus the batch slice's `memory.current`. Admission keeps the larger of the reserve floor or the difference between the last five minutes' outside usage peak and its current value. Host MemAvailable already reflects current outside use.
+
+| `config.toml` key | Default | Effect |
+|---|---|---|
+| `outside_cpu_tolerance` | 1.5 | Logical CPUs of outside load to tolerate. |
+| `outside_cpu_window_seconds` | 20 | Time constant for the outside CPU moving average. |
+| `desktop_reserve_floor_gib` | 1 | Minimum GiB to keep available for outside work. An existing `desktop_reserve_gib` supplies the floor when the new key is absent. |
 
 ## Operations
 
@@ -85,7 +95,7 @@ Run `hr history` to see completed commands and pre-launch cancellations with the
 
 - In `hr history --details`, **OPEN%** measures host-wide busy CPU during the first interval after launch. **HOST%** covers the full run. **UNDER50%** is the percentage of sampled runtime spent in intervals averaging below 50% host CPU. Intervals are about one second for ordinary commands and two seconds for quiet commands, with a final partial interval. Short runs have limited counter resolution.
 - **BACKLOG/LOW%** answers “when host CPU was below 50%, how often was another Headroom job waiting?” A value of 80 means another job was waiting at the start of intervals covering 80% of observed low-CPU time. Zero means the sampled queue was empty during that time. A dash means there were no low-CPU intervals with known queue state, or the record predates queue sampling. Jobs can arrive or leave between samples.
-- JSON breaks the overlap into seconds with a job queued behind the concurrency cap and seconds with a job waiting on another admission rule. These can overlap. Compare `low_with_backlog_seconds` with `low_queue_known_seconds` and `low_host_seconds` for magnitude and coverage. Memory reservations, manual holds, and quiet isolation can prevent safe concurrency even when there is a backlog.
+- JSON breaks the overlap into seconds with a job queued behind the configured concurrency cap and seconds with a job waiting on another admission rule, such as sustained outside CPU load. These can overlap. Compare `low_with_backlog_seconds` with `low_queue_known_seconds` and `low_host_seconds` for magnitude and coverage. Memory reservations, manual holds, and quiet isolation can prevent safe concurrency even when there is a backlog.
 - Use `hr history --quiet` to review exclusive runs. **JOB%** is the command's average share of all host logical CPUs, so a parallel benchmark expected to fill the machine should approach 100%. A serial or I/O-bound benchmark can legitimately be lower. Quiet mode protects the measurement from competition regardless of thread count. Waiting work during a quiet run is intentional.
 
 - **AVG GiB** is the arithmetic mean of periodic resident-memory samples for the running command and its descendants. Use it to size the command’s admission estimate. JSON includes `mean_rss_bytes` and `rss_samples`. Older records and jobs that finish before the first sample show a dash.
@@ -98,7 +108,7 @@ Run `hr history` to see completed commands and pre-launch cancellations with the
 
 Run `hr timeline` for wall-clock seconds with host CPU below 50%, all job slots occupied, and queued work. The summary shows how long an extra job was eligible, time blocked by each reason, and time with unknown eligibility. The scheduler samples about every two seconds while the queue or batch is active, including waits with zero commands executing. Overlapping jobs share one interval. A passing check estimates an opportunity to dispatch another job at the start of that interval. It cannot predict throughput or subsequent memory demand.
 
-`hr timeline --json` exports the interval start, duration, average host CPU, slot limit and occupancy, executing job tokens, queue depth, and the next queued job’s ID, token, memory request, and quiet flag. Tokens join to `hr history --json`. The sampler takes the next waiting job in submission order and checks holds, quiet ordering, reservations, and memory limits. The samples live in `~/.local/state/headroom/scheduler.sqlite3`. Idle time and scheduler downtime produce no samples.
+`hr timeline --json` exports the interval start, duration, average host CPU, slot limit and occupancy, executing job tokens, queue depth, and the next queued job’s ID, token, memory request, and quiet flag. Tokens join to `hr history --json`. The sampler takes the next waiting job in submission order and checks holds, quiet ordering, reservations, memory limits, and the automatic CPU limit. `reason_category` groups waits such as `outside_cpu`. The samples live in `~/.local/state/headroom/scheduler.sqlite3`. Idle time and scheduler downtime produce no samples.
 
 `hr history --details` shows seconds spent on each admission barrier and the largest observed GiB shortfall for each memory limit. Jobs canceled before launch retain their wait history, including jobs whose blocking client disappears. Canceled records use the cancellation time for display and have a null start time in JSON.
 
