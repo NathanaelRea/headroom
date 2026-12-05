@@ -4,7 +4,7 @@ Headroom is a job queue for coding agents that share a machine. It schedules the
 
 Agents keep running their normal commands. A shell shim intercepts the ones you list and queues them. When the machine is busy, the command just takes longer to return, with the same output and exit code. Agents don't need to poll, take locks, or coordinate with each other.
 
-A quiet benchmark waits for the machine to settle and holds queued jobs until it finishes, so its timings stay consistent. It can also be pinned to one logical CPU. Headroom keeps RAM free for your desktop and other apps, so agent jobs are less likely to run the machine out of memory.
+A quiet benchmark waits for the machine to settle and holds queued jobs until it finishes, so its timings stay consistent. It can also be pinned to one logical CPU. Headroom limits queued and running jobs when programs outside the queue keep the CPU busy. It keeps RAM available for those programs based on how much they used recently.
 
 ## Install
 
@@ -21,8 +21,11 @@ Keep the checkout in place. Re-running the installer restarts an active schedule
 ```sh
 hr --quiet -- ./benchmark  # Queue a benchmark for a quiet machine
 hr status --live           # Watch jobs run and see why others are waiting
-hr user -- blender         # Leave room for Blender until it exits
+hr user 30m                # Reserve half the CPU and RAM before starting a game
+hr user -- blender         # Reserve room for startup and track Blender until it exits
 ```
+
+While a user reservation is active, new jobs can start within the remaining budget. Running jobs yield CPU and keep their RAM. Headroom switches to automatic outside-load limits when the game or app starts using resources. Use `hr user off` to end a reservation early.
 
 ![Example hr status output](docs/status.svg)
 

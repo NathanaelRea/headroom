@@ -7,7 +7,7 @@ headroom history [--quiet] [--details | --json]  Show recorded commands and wait
 headroom foreground -- COMMAND [ARGS...] | hold | resume
 headroom timeline [--json]         Review shared scheduler samples and extra-slot opportunities.
 headroom shims                     Link shims for the programs named in heavy.toml.
-hr user [DURATION | off]           Watch for busy processes for 10m by default.
+hr user [DURATION | off]           Reserve CPU and RAM until outside load rises or time runs out (default 30m).
 hr user --pid PID | -- COMMAND     Share the machine until the selected process exits.
 hr is short for headroom. Submissions print a job ID. Nested submissions run inline.
 wait exits with the job's code, or 124 if --timeout elapses first (the job keeps running)."#;
@@ -89,10 +89,18 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
             return manage(&paths, action, options);
         }
         ["user", ..] => {
-            return user_work::submit(&paths.control, &original[1..], || {
-                control::activity(&paths.control, control::ActivityKind::Reservation)
-            })
-            .map_err(Into::into);
+            let poke = || {
+                let _ = call(&paths, &Request::Poke, Some(Duration::from_millis(250)));
+            };
+            let status = user_work::submit(&paths.control, &original[1..], || {
+                control::activity(&paths.control, control::ActivityKind::Reservation)?;
+                poke();
+                Ok(())
+            })?;
+            if args.as_slice() == ["user", "off"] {
+                poke();
+            }
+            return Ok(status);
         }
         ["shims"] => {
             let rules = config::heavy_rules(&paths.config)?;
@@ -103,21 +111,12 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
                 &shim_path(),
             )?);
         }
-        [action @ ("_watch" | "_watch-cleanup")] => {
-            let target = user_work::cpu_file(
-                Path::new("/proc"),
-                Path::new("/sys/fs/cgroup"),
-                &paths.slice,
-            )?;
-            if *action == "_watch" {
-                user_work::watch(&paths.control, &target, &paths.slice)?;
-            } else {
-                user_work::quota(&paths.control, &target, None)?;
-                if user_work::requests(&paths.control)?.is_empty() {
-                    match fs::remove_file(paths.control.join("observed")) {
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        result => result?,
-                    }
+        ["_watch"] => user_work::watch(&paths.control, &paths.config)?,
+        ["_watch-cleanup"] => {
+            if user_work::requests(&paths.control)?.is_empty() {
+                match fs::remove_file(paths.control.join("observed")) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    result => result?,
                 }
             }
         }

@@ -1,9 +1,19 @@
-# GiB to keep available for desktop apps and other work outside Headroom.
-desktop_reserve_gib = 2
+# Minimum free GiB for outside work. The reserve grows to cover the gap to its
+# five-minute memory peak when that gap exceeds this floor.
+desktop_reserve_floor_gib = 1
+# Outside CPU load up to this many logical CPUs is tolerated.
+outside_cpu_tolerance = 1.5
+# Time constant in seconds for smoothing outside CPU load.
+outside_cpu_window_seconds = 20
+# Fractions of the scheduler's logical CPUs and physical RAM reserved by hr user.
+user_reserve_cpu_fraction = 0.5
+user_reserve_memory_fraction = 0.5
+# Outside RAM growth in GiB that ends a timed user reservation.
+user_handoff_memory_gib = 1
 # Fallback for commands without a measured memory estimate in heavy.toml.
 default_job_gib = 4
-# Defaults to one concurrent job per logical CPU available to the scheduler.
-# Uncomment to set a fixed concurrency limit.
+# Defaults to one concurrent job per logical CPU available to the scheduler,
+# before accounting for sustained outside CPU load. Set an explicit job cap here.
 # max_parallel = 8
 # Delay new work if tasks spend this percentage of time stalled on memory.
 memory_some_avg10_limit = 5

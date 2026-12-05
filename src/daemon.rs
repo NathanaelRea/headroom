@@ -351,6 +351,8 @@ struct Daemon<'a> {
     host_interval_pct: Option<f64>,
     pending_timeline: Option<(Reading, SchedulerState)>,
     last_timeline: Option<Instant>,
+    outside: admission::OutsideUsage,
+    handoff: user_work::Handoff,
     usage: HashMap<i64, Usage>,
 }
 
@@ -1078,6 +1080,64 @@ impl Daemon<'_> {
         let Some((snapshot, reading)) = &self.snapshot else {
             return Ok(());
         };
+        let now = reading.clock.duration_since(self.started).as_secs_f64();
+        let timeline_due = tick
+            && self.last_timeline.is_none_or(|then| {
+                reading.clock.duration_since(then) >= Duration::from_millis(1900)
+            });
+        let baseline = self
+            .outside
+            .has_sample()
+            .then_some(user_work::OutsideSample {
+                cpu: self.outside.raw_cpus,
+                memory_bytes: self.outside.resources.memory_bytes,
+            });
+        let tolerance = self.config.outside_cpu_tolerance;
+        if tick {
+            let batch_usec = reading.batch.map(|stat| stat.usage_usec).or_else(|| {
+                // An absent slice accounts for no CPU time. A present but unreadable one is unknown.
+                snapshot
+                    .cgroups
+                    .first()
+                    .is_none_or(|group| group.name != self.paths.slice)
+                    .then_some(0)
+            });
+            self.outside.observe(
+                now,
+                snapshot,
+                batch_usec,
+                tolerance,
+                self.config.outside_cpu_window_seconds,
+            );
+        }
+        let sample = user_work::OutsideSample {
+            cpu: self.outside.raw_cpus,
+            memory_bytes: self.outside.resources.memory_bytes,
+        };
+        let mut reservations = user_work::reserved(&self.paths.control, host::wall_time())?;
+        let handoff = self.handoff.update(
+            &self.paths.control,
+            &mut reservations,
+            baseline.unwrap_or(sample),
+            tick.then_some(sample),
+            tolerance,
+            self.config.user_handoff_memory_bytes(),
+        )?;
+        if let Some(cpu) = handoff {
+            self.outside.seed_cpu(cpu, tolerance);
+        }
+        let outside = self.outside.resources;
+        if tick {
+            user_work::OutsideStatus {
+                cpus: outside.smoothed_cpus,
+                memory_bytes: outside.memory_bytes,
+                affinity_cpus: self.cpus.len(),
+            }
+            .write(&self.paths.runtime)?;
+        }
+        let reservation = self.handoff.reserving(&reservations).then(|| {
+            admission::Reservation::new(&self.config, self.cpus.len(), snapshot.mem_total_bytes)
+        });
         let make_waiting = |job: &Job, quiet_window| admission::WaitingJob {
             id: job.id,
             quiet: job.quiet,
@@ -1109,10 +1169,16 @@ impl Daemon<'_> {
             ));
             rows.insert(job.id, job);
         }
-        let reservation = user_work::reserved(&self.paths.control)?;
+        let quota = outside.batch_cpu_limit(self.cpus.len(), reservation);
+        if let Err(error) =
+            user_work::set_batch_quota(&self.paths.control, &self.batch.join("cpu.max"), quota)
+            && tick
+        {
+            eprintln!("hr: could not update batch CPU quota: {error}");
+        }
         let input = admission::AdmissionInput {
             config: &admission::Config {
-                desktop_reserve_gib: self.config.desktop_reserve_gib,
+                desktop_reserve_floor_gib: self.config.desktop_reserve_floor_gib,
                 memory_some_avg10_limit: self.config.memory_some_avg10_limit,
                 quiet_seconds: self.config.quiet_seconds,
                 quiet_idle_cpus: self.config.quiet_idle_cpus,
@@ -1121,21 +1187,15 @@ impl Daemon<'_> {
             },
             host: snapshot,
             hold_reason: control::hold_reason(&self.paths.control)?,
-            reservation: admission::Reservation {
-                active: reservation.is_some(),
-                extra_ram_bytes: reservation.map_or(0, |state| state.extra_ram.max(0) as u64),
-            },
+            reservation,
+            outside,
             running: &running,
             allowed_cpus: &self.cpus,
             topology: &self.topology,
-            now: reading.clock.duration_since(self.started).as_secs_f64(),
+            now,
             generation: &control::generation(&self.paths.control)?,
         };
-        if tick
-            && self.last_timeline.is_none_or(|then| {
-                reading.clock.duration_since(then) >= Duration::from_millis(1900)
-            })
-        {
+        if timeline_due {
             self.last_timeline = Some(reading.clock);
             if let Some((before, state)) = self.pending_timeline.take() {
                 let host_pct = host::interval_ticks(before.ticks, reading.ticks)
@@ -1163,17 +1223,19 @@ impl Daemon<'_> {
                         self.quiet_windows.get(&job.id).cloned().unwrap_or_default(),
                     )
                 });
-                let (would_admit, reason) =
+                let (would_admit, reason, reason_category) =
                     match admission::extra_slot(&input, candidate.as_slice()) {
-                        Some(Decision::Launch { .. }) => (Some(true), None),
-                        Some(Decision::Wait(reason)) => (Some(false), Some(reason.message)),
-                        Some(Decision::Error(reason)) => (Some(false), Some(reason)),
-                        None => (None, None),
+                        Some(Decision::Launch { .. }) => (Some(true), None, None),
+                        Some(Decision::Wait(reason)) => {
+                            (Some(false), Some(reason.message), Some(reason.category))
+                        }
+                        Some(Decision::Error(reason)) => (Some(false), Some(reason), None),
+                        None => (None, None, None),
                     };
                 self.pending_timeline = Some((
                     *reading,
                     SchedulerState {
-                        slot_limit: input.config.max_parallel.unwrap_or(self.cpus.len()),
+                        slot_limit: admission::slot_limit(&input),
                         occupied_slots: running.len(),
                         executing: executing_tokens.len(),
                         executing_tokens,
@@ -1181,6 +1243,7 @@ impl Daemon<'_> {
                         next_job: next.map(|job| job.id),
                         would_admit,
                         reason,
+                        reason_category,
                         next_token: next.map(|job| job.id.to_string()),
                         next_memory_gib: next.map(|job| job.memory_gib),
                         next_quiet: next.map(|job| job.quiet),
@@ -1293,6 +1356,7 @@ pub async fn run(paths: Paths) -> Fallible<()> {
     let cpus = host::sched_getaffinity(0)?;
     let topology = host::cpu_topology(Path::new("/sys"), &cpus);
     let config = crate::client::load_config(&paths.config).unwrap_or_default();
+    let handoff = user_work::Handoff::load(&paths.control)?;
     let mut daemon = Daemon {
         paths: Arc::new(paths),
         executable,
@@ -1314,6 +1378,8 @@ pub async fn run(paths: Paths) -> Fallible<()> {
         host_interval_pct: None,
         pending_timeline: None,
         last_timeline: None,
+        outside: admission::OutsideUsage::default(),
+        handoff,
         usage: HashMap::new(),
     };
     daemon.recover().await?;
