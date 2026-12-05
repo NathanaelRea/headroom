@@ -21,9 +21,11 @@ Keep the checkout in place. Re-running the installer restarts an active schedule
 ```sh
 hr --quiet -- ./benchmark  # Queue a benchmark for a quiet machine
 hr status --live           # Watch jobs run and see why others are waiting
-hr user 30m                # Hold the queue and slow running jobs before starting a game
-hr user -- blender         # Track Blender and leave room for it until it exits
+hr user 30m                # Reserve half the CPU and RAM before starting a game
+hr user -- blender         # Reserve room for startup and track Blender until it exits
 ```
+
+While a user reservation is active, new jobs can start within the remaining budget. Running jobs yield CPU and keep their RAM. Headroom switches to automatic outside-load limits when the game or app starts using resources. Use `hr user off` to end a reservation early.
 
 ![Example hr status output](docs/status.svg)
 

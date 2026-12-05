@@ -1,7 +1,7 @@
 //! User reservations and the batch CPU quota.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::Instant;
 
 const SAMPLE_MS: i32 = 2000;
-const RSS_WINDOW_SECONDS: f64 = 300.0;
+const CPU_SPIKE_MARGIN: f64 = 0.5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Process {
@@ -22,9 +22,8 @@ pub struct Process {
     pub ticks: i64,
     pub rss: i64,
     pub name: String,
+    exec_stack: u64,
 }
-
-pub type Samples = HashMap<(i32, u64), Process>;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Identity {
@@ -33,23 +32,161 @@ pub struct Identity {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
-struct RssSample {
-    timestamp: f64,
+struct ProcessBaseline {
+    ticks: i64,
     rss: i64,
+    launcher: Option<(String, u64)>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct Observation {
-    pub tracked: BTreeMap<String, Identity>,
-    pub sampled: Vec<String>,
-    pub names: Vec<String>,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Tracked {
+    #[serde(flatten)]
+    pub identity: Identity,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub rss: i64,
-    rss_history: Vec<RssSample>,
+    #[serde(default)]
     pub cpu: f64,
-    pub extra_ram: i64,
-    pub provisional: bool,
-    pub hold_until: Option<f64>,
+    #[serde(default)]
+    pub measured: bool,
+}
+
+impl Tracked {
+    fn pending(identity: Identity) -> Self {
+        Self {
+            identity,
+            name: String::new(),
+            rss: 0,
+            cpu: 0.0,
+            measured: false,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Observation {
+    tracked: BTreeMap<String, Tracked>,
+}
+
+#[derive(Default)]
+pub struct Reservations {
+    timed: BTreeMap<PathBuf, f64>,
+    pub tracked: BTreeMap<String, Tracked>,
+}
+
+impl Reservations {
+    pub fn until(&self) -> Option<f64> {
+        self.timed.values().copied().max_by(f64::total_cmp)
+    }
+
+    pub fn active(&self) -> bool {
+        !self.timed.is_empty() || self.tracked.values().any(|process| !process.measured)
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct OutsideSample {
+    pub cpu: Option<f64>,
+    pub memory_bytes: u64,
+}
+
+#[derive(Default)]
+pub struct Handoff {
+    baselines: BTreeMap<PathBuf, OutsideSample>,
+    measured: BTreeSet<String>,
+}
+
+impl Handoff {
+    pub fn load(control: &Path) -> io::Result<Self> {
+        Ok(Self {
+            baselines: read(&control.join("reservation-baselines"))?.unwrap_or_default(),
+            measured: BTreeSet::new(),
+        })
+    }
+
+    pub fn reserving(&self, reservations: &Reservations) -> bool {
+        reservations.active()
+            || reservations
+                .tracked
+                .keys()
+                .any(|id| !self.measured.contains(id))
+    }
+
+    pub fn update(
+        &mut self,
+        control: &Path,
+        reservations: &mut Reservations,
+        baseline: OutsideSample,
+        sample: Option<OutsideSample>,
+        tolerance: f64,
+        memory_threshold: u64,
+    ) -> io::Result<Option<f64>> {
+        let mut changed = false;
+        let mut released = Vec::new();
+        self.baselines.retain(|path, _| {
+            let keep = reservations.timed.contains_key(path);
+            changed |= !keep;
+            keep
+        });
+        for path in reservations.timed.keys() {
+            let start = self.baselines.entry(path.clone()).or_insert_with(|| {
+                changed = true;
+                baseline
+            });
+            if sample.is_some_and(|current| {
+                current.cpu.is_some_and(|cpu| {
+                    cpu >= tolerance.max(start.cpu.unwrap_or(0.0)) + CPU_SPIKE_MARGIN
+                }) || current.memory_bytes.saturating_sub(start.memory_bytes) >= memory_threshold
+            }) {
+                released.push(path.clone());
+            }
+        }
+        for path in &released {
+            remove(path)?;
+            reservations.timed.remove(path);
+            self.baselines.remove(path);
+        }
+        if changed || !released.is_empty() {
+            atomic(&control.join("reservation-baselines"), &self.baselines)?;
+        }
+
+        // Keep the explicit reservation until the scheduler has fresh host accounting.
+        let Some(sample) = sample else {
+            return Ok(None);
+        };
+        // Track aliases separately so replacing a request after `off` starts fresh.
+        let mut tracked_handoff = false;
+        self.measured
+            .retain(|id| reservations.tracked.contains_key(id));
+        for (id, process) in &reservations.tracked {
+            if process.measured && self.measured.insert(id.clone()) {
+                tracked_handoff = true;
+            }
+        }
+        Ok(if tracked_handoff || !released.is_empty() {
+            sample.cpu
+        } else {
+            None
+        })
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct OutsideStatus {
+    pub cpus: f64,
+    pub memory_bytes: u64,
+    pub affinity_cpus: usize,
+}
+
+impl OutsideStatus {
+    pub fn read(runtime: &Path) -> io::Result<Option<Self>> {
+        read(&runtime.join("outside-load"))
+    }
+
+    pub fn write(&self, runtime: &Path) -> io::Result<()> {
+        atomic(&runtime.join("outside-load"), self)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -57,9 +194,10 @@ pub struct Observation {
 struct Request {
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     identity: Option<Identity>,
+    #[serde(rename = "hold_until", skip_serializing_if = "Option::is_none")]
+    until: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    hold_until: Option<f64>,
-    initial_ram: i64,
+    baseline: Option<ProcessBaseline>,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -160,6 +298,11 @@ pub fn process(proc_dir: &Path, pid: i32) -> io::Result<Option<Process>> {
         ticks: number(11)? + number(12)?,
         rss: number(21)? * sysconf(libc::_SC_PAGE_SIZE),
         name: name.split_once('(').ok_or_else(bad_stat)?.1.to_owned(),
+        // The stack address changes on exec even if the new command has the same name.
+        exec_stack: fields
+            .get(25)
+            .and_then(|field| field.parse().ok())
+            .unwrap_or(0),
     }))
 }
 
@@ -198,15 +341,6 @@ pub fn requests(control: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn available_ram(proc_dir: &Path) -> io::Result<i64> {
-    fs::read_to_string(proc_dir.join("meminfo"))?
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))
-        .and_then(|line| line.split_ascii_whitespace().next()?.parse::<i64>().ok())
-        .map(|kib| kib * 1024)
-        .ok_or_else(|| invalid("MemAvailable missing from meminfo"))
-}
-
 pub fn submit(
     control: &Path,
     args: &[String],
@@ -215,14 +349,7 @@ pub fn submit(
     let source = Procfs {
         directory: Path::new("/proc"),
     };
-    submit_with(
-        control,
-        args,
-        notify,
-        &source,
-        crate::host::wall_time,
-        || available_ram(source.directory),
-    )
+    submit_with(control, args, notify, &source, crate::host::wall_time)
 }
 
 pub fn submit_with(
@@ -231,7 +358,6 @@ pub fn submit_with(
     notify: impl FnOnce() -> io::Result<()>,
     source: &impl ProcessSource,
     now: impl FnOnce() -> f64,
-    available: impl FnOnce() -> io::Result<i64>,
 ) -> io::Result<i32> {
     let directory = control.join("requests");
     match fs::DirBuilder::new().mode(0o700).create(&directory) {
@@ -276,6 +402,11 @@ pub fn submit_with(
             pid: numeric,
             start: p.start,
         });
+        request.baseline = Some(ProcessBaseline {
+            ticks: p.ticks,
+            rss: p.rss,
+            launcher: command.is_some().then_some((p.name, p.exec_stack)),
+        });
         format!("Tracking PID {pid} until it exits. See hr status for usage.")
     } else {
         let duration = match args {
@@ -284,15 +415,10 @@ pub fn submit_with(
             _ => return Err(invalid(USER_USAGE)),
         };
         let seconds = duration_seconds(duration).ok_or_else(|| invalid(USER_USAGE))?;
-        request.hold_until = Some(now() + seconds as f64);
-        format!(
-            "Holding new jobs and limiting the batch to one CPU for {seconds}s. Run hr user off to release."
-        )
+        request.until = Some(now() + seconds as f64);
+        format!("Reserved CPU and RAM for up to {seconds}s. Run hr user off to release.")
     };
     let path = directory.join(format!("{}.json", nonce()?));
-    if request.identity.is_some() {
-        request.initial_ram = available()? / 4;
-    }
     atomic(&path, &request)?;
     notify()?;
     {
@@ -342,130 +468,98 @@ fn request_id(path: &Path) -> String {
         .into_owned()
 }
 
-pub fn refresh(
+type Samples = BTreeMap<(i32, u64), Process>;
+
+fn refresh(
     control: &Path,
     now: f64,
-    previous: &Samples,
+    previous: &mut Samples,
     elapsed: f64,
     source: &impl ProcessSource,
-) -> io::Result<Samples> {
+    memory_threshold: u64,
+) -> io::Result<Observation> {
     let former = read::<Observation>(&control.join("observed"))?.unwrap_or_default();
-    let mut samples = Samples::new();
     let mut state = Observation::default();
-    let mut pending_ram = 0;
-    let mut floor_ram = 0;
-    let mut growth = 0;
-    let mut continuing = false;
-    let mut members = BTreeSet::new();
+    let mut samples = Samples::new();
     let hz = source.ticks_per_second();
     for (path, request) in read_requests(control)? {
-        if request.hold_until.is_some_and(|until| now < until) {
+        if request.until.is_some_and(|until| now < until) {
             continue;
         }
         let Some(identity) = request.identity else {
-            // Expired holds and pre-upgrade discovery requests have no tracked PID.
+            // Expired reservations and pre-upgrade discovery requests have no PID.
+            remove(&path)?;
+            continue;
+        };
+        let Some(p) = source
+            .process(identity.pid)?
+            .filter(|p| p.start == identity.start)
+        else {
             remove(&path)?;
             continue;
         };
         let id = request_id(&path);
-        continuing |= former.sampled.contains(&id);
-        let p = source
-            .process(identity.pid)?
-            .filter(|p| p.start == identity.start);
-        let Some(p) = p else {
-            remove(&path)?;
-            continue;
+        let old = previous.get(&(p.pid, p.start));
+        let prior_activity = former
+            .tracked
+            .get(&id)
+            .is_some_and(|tracked| tracked.measured);
+        let cpu = old.filter(|_| elapsed > 0.0).map_or(0.0, |old| {
+            (p.ticks - old.ticks).max(0) as f64 / (hz * elapsed)
+        });
+        let activity = match request.baseline {
+            Some(ProcessBaseline {
+                launcher: Some((name, stack)),
+                ..
+            }) => {
+                let execed =
+                    p.name != name || (p.exec_stack != 0 && stack != 0 && p.exec_stack != stack);
+                execed && (p.rss > 0 || cpu > 0.0)
+            }
+            Some(baseline) => {
+                p.ticks > baseline.ticks
+                    || p.rss > baseline.rss
+                    || p.rss.max(0) as u64 >= memory_threshold
+            }
+            None => {
+                cpu > 0.0
+                    || old.is_some_and(|old| p.rss > old.rss)
+                    || p.rss.max(0) as u64 >= memory_threshold
+            }
         };
-        state.sampled.push(id.clone());
-        floor_ram = floor_ram.max(request.initial_ram);
         state.tracked.insert(
             id,
-            Identity {
-                pid: p.pid,
-                start: p.start,
+            Tracked {
+                identity,
+                name: p.name.clone(),
+                rss: p.rss,
+                cpu,
+                measured: prior_activity || activity,
             },
         );
-        let key = (p.pid, p.start);
-        if !previous.contains_key(&key) {
-            pending_ram = pending_ram.max(request.initial_ram);
-        }
-        if members.insert(key) {
-            state.names.push(format!("{} ({})", p.name, p.pid));
-            state.rss += p.rss;
-            if elapsed > 0.0
-                && let Some(old) = previous.get(&key)
-            {
-                state.cpu += (p.ticks - old.ticks).max(0) as f64 / (hz * elapsed);
-                growth += (p.rss - old.rss).max(0);
-            }
-        }
-        samples.insert(key, p);
+        samples.insert((p.pid, p.start), p);
     }
-    if !state.sampled.is_empty() {
-        // All-new request files can follow `hr user off` before the next sample.
-        if continuing {
-            state.rss_history = former.rss_history;
-            let window = now - RSS_WINDOW_SECONDS..=now;
-            state
-                .rss_history
-                .retain(|sample| window.contains(&sample.timestamp));
-        }
-        state.rss_history.push(RssSample {
-            timestamp: now,
-            rss: state.rss,
-        });
-    }
-    let recent_peak = state
-        .rss_history
-        .iter()
-        .map(|sample| sample.rss)
-        .max()
-        .unwrap_or(state.rss);
-    state.extra_ram = pending_ram
-        .max(growth)
-        .max(recent_peak.saturating_sub(state.rss))
-        .max(floor_ram.saturating_sub(state.rss));
-    state.provisional = pending_ram != 0;
     atomic(&control.join("observed"), &state)?;
-    Ok(samples)
+    *previous = samples;
+    Ok(state)
 }
 
-pub fn reserved(control: &Path, now: f64) -> io::Result<Option<Observation>> {
-    let mut requests = read_requests(control)?;
-    let hold_until = requests
-        .iter()
-        .filter_map(|(_, request)| request.hold_until)
-        .filter(|until| now < *until)
-        .max_by(f64::total_cmp);
-    requests.retain(|(_, request)| request.identity.is_some());
-    if requests.is_empty() {
-        return Ok(hold_until.map(|until| Observation {
-            hold_until: Some(until),
-            ..Observation::default()
-        }));
-    }
+pub fn reserved(control: &Path, now: f64) -> io::Result<Reservations> {
+    let mut reservations = Reservations::default();
     let mut state = read::<Observation>(&control.join("observed"))?.unwrap_or_default();
-    let mut floor_ram = 0;
-    let mut pending_ram = None;
-    let mut continuing = false;
-    for (path, request) in requests {
-        floor_ram = floor_ram.max(request.initial_ram);
-        if state.sampled.contains(&request_id(&path)) {
-            continuing = true;
-        } else {
-            pending_ram = Some(pending_ram.unwrap_or(0).max(request.initial_ram));
+    for (path, request) in read_requests(control)? {
+        if let Some(until) = request.until.filter(|until| now < *until) {
+            reservations.timed.insert(path, until);
+        } else if let Some(identity) = request.identity {
+            let id = request_id(&path);
+            let tracked = state
+                .tracked
+                .remove(&id)
+                .unwrap_or_else(|| Tracked::pending(identity));
+            reservations.tracked.insert(id, tracked);
         }
     }
-    if !continuing {
-        state = Observation::default();
-    }
-    state.hold_until = hold_until;
-    state.provisional |= pending_ram.is_some();
-    state.extra_ram = state
-        .extra_ram
-        .max(pending_ram.unwrap_or(0))
-        .max(floor_ram.saturating_sub(state.rss));
-    Ok(Some(state))
+    Ok(reservations)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -530,8 +624,12 @@ pub fn set_batch_quota(control: &Path, target: &Path, cpu_limit: Option<f64>) ->
     Ok(())
 }
 
-pub fn wait_for_sample(state: &Observation) -> io::Result<()> {
-    let pids: BTreeSet<_> = state.tracked.values().map(|entry| entry.pid).collect();
+fn wait_for_sample(state: &Observation) -> io::Result<()> {
+    let pids: BTreeSet<_> = state
+        .tracked
+        .values()
+        .map(|entry| entry.identity.pid)
+        .collect();
     let mut fds = Vec::new();
     for pid in pids {
         // SAFETY: pidfd_open takes scalar PID and flags, with no pointers.
@@ -580,7 +678,7 @@ pub fn wait_for_sample(state: &Observation) -> io::Result<()> {
     }
 }
 
-pub fn watch(control: &Path) -> io::Result<()> {
+pub fn watch(control: &Path, config_dir: &Path) -> io::Result<()> {
     let source = Procfs {
         directory: Path::new("/proc"),
     };
@@ -589,17 +687,19 @@ pub fn watch(control: &Path) -> io::Result<()> {
     while !requests(control)?.is_empty() {
         let now = Instant::now();
         let wall = crate::host::wall_time();
-        previous = refresh(
+        let config = crate::client::load_config(config_dir).unwrap_or_default();
+        let state = refresh(
             control,
             wall,
-            &previous,
+            &mut previous,
             (now - last).as_secs_f64(),
             &source,
+            config.user_handoff_memory_bytes(),
         )?;
         last = now;
-        let Some(state) = reserved(control, wall)? else {
+        if requests(control)?.is_empty() {
             break;
-        };
+        }
         wait_for_sample(&state)?;
     }
     Ok(())
@@ -641,51 +741,46 @@ mod tests {
         }
     }
 
+    fn submit_at(control: &Path, args: &[&str], source: &Source, now: f64) {
+        let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        submit_with(control, &args, || Ok(()), source, || now).unwrap();
+    }
+
     #[test]
     fn timed_reservations_expire_and_off_releases_all() {
         let tmp = Temp::new();
         let source = Source::default();
-        for (args, began) in [(vec![], 100.), (vec!["30s".into()], 200.)] {
-            submit_with(
-                &tmp.0,
-                &args,
-                || Ok(()),
-                &source,
-                || began,
-                || unreachable!(),
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            reserved(&tmp.0, 100.).unwrap().unwrap().hold_until,
-            Some(1900.)
-        );
-        assert!(reserved(&tmp.0, 1900.).unwrap().is_none());
-        refresh(&tmp.0, 1900., &Samples::new(), 2., &source).unwrap();
+        submit_at(&tmp.0, &[], &source, 100.);
+        submit_at(&tmp.0, &["30s"], &source, 200.);
+        assert_eq!(reserved(&tmp.0, 100.).unwrap().until(), Some(1900.));
+        assert!(!reserved(&tmp.0, 1900.).unwrap().active());
+        refresh(
+            &tmp.0,
+            1900.,
+            &mut Samples::new(),
+            2.,
+            &source,
+            2 * GIB as u64,
+        )
+        .unwrap();
         assert!(requests(&tmp.0).unwrap().is_empty());
-        submit_with(
-            &tmp.0,
-            &["1h".into()],
-            || Ok(()),
-            &source,
-            || 1900.,
-            || unreachable!(),
-        )
-        .unwrap();
-        assert_eq!(
-            reserved(&tmp.0, 1900.).unwrap().unwrap().hold_until,
-            Some(5500.)
-        );
-        submit_with(
-            &tmp.0,
-            &["off".into()],
-            || Ok(()),
-            &source,
-            || 1901.,
-            || unreachable!(),
-        )
-        .unwrap();
-        assert!(reserved(&tmp.0, 1901.).unwrap().is_none());
+
+        submit_at(&tmp.0, &["1h"], &source, 1900.);
+        let source = tracked_source();
+        submit_at(&tmp.0, &["--pid", "123"], &source, 1900.);
+        assert_eq!(reserved(&tmp.0, 1900.).unwrap().until(), Some(5500.));
+        submit_at(&tmp.0, &["off"], &source, 1901.);
+        assert!(!reserved(&tmp.0, 1901.).unwrap().active());
+        assert!(requests(&tmp.0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn existing_timed_requests_keep_their_deadline() {
+        let tmp = Temp::new();
+        let path = tmp.0.join("requests/hold.json");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        atomic(&path, &serde_json::json!({"hold_until": 700.})).unwrap();
+        assert_eq!(reserved(&tmp.0, 100.).unwrap().until(), Some(700.));
     }
 
     #[test]
@@ -698,169 +793,203 @@ mod tests {
             &serde_json::json!({"until": 700., "initial_ram": GIB}),
         )
         .unwrap();
-        assert!(reserved(&tmp.0, 100.).unwrap().is_none());
-        refresh(&tmp.0, 100., &Samples::new(), 2., &Source::default()).unwrap();
+        assert!(!reserved(&tmp.0, 100.).unwrap().active());
+        refresh(
+            &tmp.0,
+            100.,
+            &mut Samples::new(),
+            2.,
+            &Source::default(),
+            2 * GIB as u64,
+        )
+        .unwrap();
         assert!(!path.exists());
     }
 
     #[test]
-    fn measurement_replaces_provisional_budget() {
+    fn cpu_spike_hands_off_and_seeds_auto_quota() {
+        timed_handoff(
+            OutsideSample {
+                cpu: Some(2.5),
+                memory_bytes: 4 * GIB as u64,
+            },
+            OutsideSample {
+                cpu: Some(2.9),
+                memory_bytes: 4 * GIB as u64,
+            },
+            OutsideSample {
+                cpu: Some(4.0),
+                memory_bytes: 4 * GIB as u64,
+            },
+            13.5,
+        );
+    }
+
+    #[test]
+    fn memory_growth_hands_off_and_seeds_auto_quota() {
+        timed_handoff(
+            OutsideSample {
+                cpu: Some(1.0),
+                memory_bytes: 4 * GIB as u64,
+            },
+            OutsideSample {
+                cpu: Some(1.75),
+                memory_bytes: 5 * GIB as u64 - 1,
+            },
+            OutsideSample {
+                cpu: Some(1.75),
+                memory_bytes: 5 * GIB as u64,
+            },
+            15.75,
+        );
+    }
+
+    fn timed_handoff(
+        start: OutsideSample,
+        below_threshold: OutsideSample,
+        spike: OutsideSample,
+        expected_quota: f64,
+    ) {
         let tmp = Temp::new();
-        let mut source = Source {
+        submit_at(&tmp.0, &[], &Source::default(), 100.);
+        let mut reservations = reserved(&tmp.0, 101.).unwrap();
+        let mut handoff = Handoff::default();
+        assert_eq!(
+            handoff
+                .update(
+                    &tmp.0,
+                    &mut reservations,
+                    start,
+                    Some(below_threshold),
+                    1.5,
+                    GIB as u64
+                )
+                .unwrap(),
+            None
+        );
+        assert!(reservations.active());
+
+        // A scheduler restart preserves the original baseline.
+        let mut handoff = Handoff::load(&tmp.0).unwrap();
+        let seed = handoff
+            .update(
+                &tmp.0,
+                &mut reservations,
+                below_threshold,
+                Some(spike),
+                1.5,
+                GIB as u64,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!reservations.active());
+        assert!(requests(&tmp.0).unwrap().is_empty());
+        let mut automatic = crate::admission::OutsideUsage::default();
+        automatic.seed_cpu(seed, 1.5);
+        assert_eq!(
+            automatic.resources.batch_cpu_limit(16, None),
+            Some(expected_quota)
+        );
+    }
+
+    fn tracked_source() -> Source {
+        Source {
             process: Some(Process {
                 pid: 123,
                 start: 55,
                 ticks: 100,
                 rss: GIB,
                 name: "renderer".into(),
+                exec_stack: 1234,
             }),
+        }
+    }
+
+    #[test]
+    fn pid_reserves_until_activity_and_stays_tracked_until_exit() {
+        let tmp = Temp::new();
+        let mut source = tracked_source();
+        submit_at(&tmp.0, &["--pid", "123"], &source, 10.);
+        let mut samples = Samples::new();
+        let mut handoff = Handoff::default();
+        let host = OutsideSample {
+            cpu: Some(3.0),
+            memory_bytes: 4 * GIB as u64,
         };
-        submit_with(
-            &tmp.0,
-            &["--pid".into(), "123".into()],
-            || Ok(()),
-            &source,
-            || 10.0,
-            || Ok(4 * GIB),
-        )
-        .unwrap();
-        let request: serde_json::Value = read(&requests(&tmp.0).unwrap()[0]).unwrap().unwrap();
+        refresh(&tmp.0, 10., &mut samples, 2., &source, 2 * GIB as u64).unwrap();
+        refresh(&tmp.0, 12., &mut samples, 2., &source, 2 * GIB as u64).unwrap();
+        assert!(reserved(&tmp.0, 12.).unwrap().active());
+        source.process.as_mut().unwrap().ticks += 600;
+        refresh(&tmp.0, 14., &mut samples, 2., &source, 2 * GIB as u64).unwrap();
+        let mut reservations = reserved(&tmp.0, 14.).unwrap();
+        assert!(!reservations.active());
+        assert_eq!(reservations.tracked.len(), 1);
         assert_eq!(
-            request,
-            serde_json::json!({"pid": 123, "start": 55, "initial_ram": GIB})
+            handoff
+                .update(&tmp.0, &mut reservations, host, None, 1.5, GIB as u64)
+                .unwrap(),
+            None
         );
-        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source).unwrap();
-        assert!(reserved(&tmp.0, 0.).unwrap().unwrap().provisional);
-        let p = source.process.as_mut().unwrap();
-        p.ticks += 300;
-        p.rss += 4096;
-        refresh(&tmp.0, 12.0, &prior, 2.0, &source).unwrap();
-        let state = reserved(&tmp.0, 0.).unwrap().unwrap();
-        assert!(!state.provisional);
-        assert_eq!(state.cpu, 1.5);
-        assert_eq!(state.extra_ram, 4096);
+        assert!(handoff.reserving(&reservations));
+        assert_eq!(
+            handoff
+                .update(&tmp.0, &mut reservations, host, Some(host), 1.5, GIB as u64)
+                .unwrap(),
+            Some(3.0)
+        );
+        assert!(!handoff.reserving(&reservations));
+        assert_eq!(
+            handoff
+                .update(&tmp.0, &mut reservations, host, Some(host), 1.5, GIB as u64)
+                .unwrap(),
+            None
+        );
 
         source.process.as_mut().unwrap().start += 1;
-        refresh(&tmp.0, 14.0, &prior, 2.0, &source).unwrap();
-        assert!(reserved(&tmp.0, 14.0).unwrap().is_none());
+        refresh(&tmp.0, 16., &mut samples, 2., &source, 2 * GIB as u64).unwrap();
+        assert!(reserved(&tmp.0, 16.).unwrap().tracked.is_empty());
     }
 
-    fn reserve_process(control: &Path, rss: i64, initial_ram: i64) -> Source {
-        let source = Source {
-            process: Some(Process {
-                pid: 123,
-                start: 55,
-                ticks: 100,
-                rss,
-                name: "renderer".into(),
-            }),
-        };
-        submit_with(
-            control,
-            &["--pid".into(), "123".into()],
-            || Ok(()),
-            &source,
-            || 10.0,
-            || Ok(4 * initial_ram),
+    #[test]
+    fn command_hands_off_after_exec_even_with_the_same_name() {
+        let tmp = Temp::new();
+        let mut source = tracked_source();
+        let process = source.process.as_ref().unwrap();
+        let path = tmp.0.join("requests/command.json");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        atomic(
+            &path,
+            &Request {
+                identity: Some(Identity {
+                    pid: process.pid,
+                    start: process.start,
+                }),
+                baseline: Some(ProcessBaseline {
+                    ticks: process.ticks,
+                    rss: process.rss,
+                    launcher: Some((process.name.clone(), process.exec_stack)),
+                }),
+                ..Request::default()
+            },
         )
         .unwrap();
-        source
-    }
-
-    #[test]
-    fn rss_drop_reserves_the_gap_to_the_recent_peak() {
-        let tmp = Temp::new();
-        let mut source = reserve_process(&tmp.0, 8 * GIB, GIB);
-        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source).unwrap();
-        source.process.as_mut().unwrap().rss = 2 * GIB;
-        let current = refresh(&tmp.0, 12.0, &prior, 2.0, &source).unwrap();
-        refresh(&tmp.0, 14.0, &current, 2.0, &source).unwrap();
-        let state = reserved(&tmp.0, 0.).unwrap().unwrap();
-        assert_eq!(state.rss, 2 * GIB);
-        assert_eq!(state.extra_ram, 6 * GIB);
-        assert!(!state.provisional);
-    }
-
-    #[test]
-    fn rss_peak_expires_after_five_minutes() {
-        let tmp = Temp::new();
-        let mut source = reserve_process(&tmp.0, 8 * GIB, GIB);
-        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source).unwrap();
-        source.process.as_mut().unwrap().rss = 2 * GIB;
-        let current = refresh(&tmp.0, 310.0, &prior, 300.0, &source).unwrap();
-        assert_eq!(reserved(&tmp.0, 0.).unwrap().unwrap().extra_ram, 6 * GIB);
-        refresh(&tmp.0, 312.0, &current, 2.0, &source).unwrap();
-        let state = reserved(&tmp.0, 0.).unwrap().unwrap();
-        assert_eq!(state.extra_ram, 0);
-        assert_eq!(state.rss_history.len(), 2);
-    }
-
-    #[test]
-    fn initial_ram_remains_a_floor_after_sampling() {
-        let tmp = Temp::new();
-        let mut source = reserve_process(&tmp.0, 2 * GIB, 6 * GIB);
-        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source).unwrap();
-        let state = reserved(&tmp.0, 0.).unwrap().unwrap();
-        assert_eq!(state.extra_ram, 6 * GIB);
-        assert!(state.provisional);
-
-        let current = refresh(&tmp.0, 12.0, &prior, 2.0, &source).unwrap();
-        let state = reserved(&tmp.0, 0.).unwrap().unwrap();
-        assert!(!state.provisional);
-        assert_eq!(state.extra_ram, 4 * GIB);
-
-        let observed = tmp.0.join("observed");
-        let mut legacy: serde_json::Value = read(&observed).unwrap().unwrap();
-        legacy.as_object_mut().unwrap().remove("rss_history");
-        legacy["extra_ram"] = 0.into();
-        atomic(&observed, &legacy).unwrap();
-        assert_eq!(reserved(&tmp.0, 0.).unwrap().unwrap().extra_ram, 4 * GIB);
-
-        source.process.as_mut().unwrap().rss = 7 * GIB;
-        let grown = refresh(&tmp.0, 14.0, &current, 2.0, &source).unwrap();
-        assert_eq!(reserved(&tmp.0, 0.).unwrap().unwrap().extra_ram, 5 * GIB);
-        refresh(&tmp.0, 16.0, &grown, 2.0, &source).unwrap();
-        assert_eq!(reserved(&tmp.0, 0.).unwrap().unwrap().extra_ram, 0);
-    }
-
-    #[test]
-    fn rss_history_clears_when_the_reservation_ends() {
-        let tmp = Temp::new();
-        let source = reserve_process(&tmp.0, 8 * GIB, GIB);
-        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source).unwrap();
-        refresh(&tmp.0, 12.0, &prior, 2.0, &Source::default()).unwrap();
-        assert!(reserved(&tmp.0, 0.).unwrap().is_none());
-        let state: Observation = read(&tmp.0.join("observed")).unwrap().unwrap();
-        assert!(state.rss_history.is_empty());
-
-        let source = reserve_process(&tmp.0, 2 * GIB, GIB);
-        refresh(&tmp.0, 14.0, &Samples::new(), 2.0, &source).unwrap();
-        assert_eq!(reserved(&tmp.0, 0.).unwrap().unwrap().extra_ram, GIB);
-    }
-
-    #[test]
-    fn replacement_reservation_starts_fresh_without_an_idle_sample() {
-        let tmp = Temp::new();
-        let source = reserve_process(&tmp.0, 8 * GIB, GIB);
-        let prior = refresh(&tmp.0, 10.0, &Samples::new(), 2.0, &source).unwrap();
-        submit_with(
+        let mut samples = Samples::new();
+        source.process.as_mut().unwrap().ticks += 1;
+        refresh(&tmp.0, 10., &mut samples, 2., &source, 2 * GIB as u64).unwrap();
+        assert!(reserved(&tmp.0, 10.).unwrap().active());
+        source.process.as_mut().unwrap().exec_stack += 1;
+        refresh(&tmp.0, 12., &mut samples, 2., &source, 2 * GIB as u64).unwrap();
+        assert!(!reserved(&tmp.0, 12.).unwrap().active());
+        refresh(
             &tmp.0,
-            &["off".into()],
-            || Ok(()),
-            &source,
-            || 11.0,
-            || Ok(4 * GIB),
+            14.,
+            &mut samples,
+            2.,
+            &Source::default(),
+            2 * GIB as u64,
         )
         .unwrap();
-
-        let source = reserve_process(&tmp.0, 2 * GIB, GIB);
-        let state = reserved(&tmp.0, 0.).unwrap().unwrap();
-        assert!(state.provisional);
-        assert_eq!(state.extra_ram, GIB);
-        assert_eq!(state.rss, 0);
-
-        refresh(&tmp.0, 12.0, &prior, 2.0, &source).unwrap();
-        assert_eq!(reserved(&tmp.0, 0.).unwrap().unwrap().extra_ram, 0);
+        assert!(requests(&tmp.0).unwrap().is_empty());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Queue and history display.
 use crate::{
+    admission::Reservation,
     control,
     db::{self, Fallible},
     host,
@@ -145,8 +146,9 @@ pub struct StatusSnapshot {
     pub host_memory: Option<(u64, u64)>,
     pub batch_used_bytes: Option<u64>,
     pub admission_reason: String,
-    pub reservation: Option<user_work::Observation>,
-    pub affinity_cpus: usize,
+    pub reservation: Option<(Reservation, Option<f64>)>,
+    pub tracked: Vec<user_work::Tracked>,
+    pub outside: Option<user_work::OutsideStatus>,
 }
 
 fn shell_join(argv: &[String]) -> String {
@@ -190,7 +192,8 @@ pub fn render_status(
         batch_used_bytes,
         admission_reason,
         reservation,
-        affinity_cpus,
+        tracked,
+        outside,
     } = snapshot;
     let visible = |row: &&StatusRow| row.state != State::Canceled || row.started.is_some();
     let mut selected: Vec<_> = rows
@@ -263,11 +266,8 @@ pub fn render_status(
         &broken
     } else if !admission_reason.is_empty() {
         admission_reason
-    } else if reservation
-        .as_ref()
-        .is_some_and(|state| state.hold_until.is_some())
-    {
-        "reserved for user"
+    } else if reservation.is_some() {
+        "limited by user reservation"
     } else {
         "open"
     };
@@ -295,39 +295,44 @@ pub fn render_status(
             general(committed)
         )?;
     }
-    if let Some(reservation) = reservation {
-        if let Some(until) = reservation.hold_until {
+    if let Some((reservation, until)) = reservation {
+        write!(out, "User reservation: {}", reservation.description())?;
+        if let Some(until) = until {
             let seconds = (until - *now).ceil() as u64;
-            let remaining = if seconds >= 60 {
-                format!("{}m {:02}s", seconds / 60, seconds % 60)
+            if seconds >= 60 {
+                write!(out, " | {}m {:02}s remaining", seconds / 60, seconds % 60)?;
             } else {
-                format!("{seconds}s")
+                write!(out, " | {seconds}s remaining")?;
+            }
+        }
+        writeln!(out)?;
+    }
+    for process in tracked {
+        let pid = process.identity.pid;
+        if process.name.is_empty() {
+            writeln!(out, "User process: PID {pid} | awaiting sample")?;
+        } else {
+            let phase = if process.measured {
+                "handed off"
+            } else {
+                "awaiting activity"
             };
             writeln!(
                 out,
-                "User reservation: {remaining} remaining | batch limited to 1 CPU"
+                "User process: {} ({pid}) | {:.1} CPUs, {:.2} GiB RSS | {phase}",
+                process.name,
+                process.cpu,
+                process.rss as f64 / GIB
             )?;
         }
-        let names = if reservation.names.is_empty() {
-            "awaiting process sample".into()
-        } else {
-            reservation.names.join(", ")
-        };
-        if reservation.provisional {
-            writeln!(
-                out,
-                "User reservation: provisional {} CPUs, {:.1} GiB RAM | {names}",
-                general(*affinity_cpus as f64 / 2.0),
-                reservation.extra_ram as f64 / GIB
-            )?;
-        } else if !reservation.names.is_empty() {
-            writeln!(
-                out,
-                "User process: {names} | {:.1} CPUs, {:.2} GiB RSS",
-                reservation.cpu,
-                reservation.rss as f64 / GIB
-            )?;
-        }
+    }
+    if let Some(outside) = outside {
+        writeln!(
+            out,
+            "Outside load: {:.1} CPUs / {:.1} GiB",
+            outside.cpus,
+            outside.memory_bytes as f64 / GIB
+        )?;
     }
     let rank = |state: State| state.min(State::Finished);
     selected.sort_by_key(|row| (rank(row.state), row.id));
@@ -627,14 +632,34 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
         });
     }
     let now = host::wall_time();
+    let host_memory = host::host_memory(Path::new("/proc")).ok();
+    let outside = user_work::OutsideStatus::read(&paths.runtime)?;
+    let reservations = user_work::reserved(&paths.control, now)?;
+    let reservation = if reservations.active() {
+        let config = crate::client::load_config(&paths.config).unwrap_or_default();
+        let cpus = match &outside {
+            Some(outside) => outside.affinity_cpus,
+            None => host::sched_getaffinity(0)?.len(),
+        };
+        host_memory.map(|(total, _)| (Reservation::new(&config, cpus, total), reservations.until()))
+    } else {
+        None
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let tracked = reservations
+        .tracked
+        .into_values()
+        .filter(|process| seen.insert(process.identity.pid))
+        .collect();
     Ok(StatusSnapshot {
         rows: jobs,
         now,
-        host_memory: host::host_memory(Path::new("/proc")).ok(),
+        host_memory,
         batch_used_bytes: host::cgroup_used(&batch).ok(),
         admission_reason: control::hold_reason(&paths.control)?.into(),
-        reservation: user_work::reserved(&paths.control, now)?,
-        affinity_cpus: host::sched_getaffinity(0)?.len(),
+        reservation,
+        tracked,
+        outside,
     })
 }
 

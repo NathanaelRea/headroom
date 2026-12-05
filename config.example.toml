@@ -5,6 +5,11 @@ desktop_reserve_floor_gib = 1
 outside_cpu_tolerance = 1.5
 # Time constant in seconds for smoothing outside CPU load.
 outside_cpu_window_seconds = 20
+# Fractions of the scheduler's logical CPUs and physical RAM reserved by hr user.
+user_reserve_cpu_fraction = 0.5
+user_reserve_memory_fraction = 0.5
+# Outside RAM growth in GiB that ends a timed user reservation.
+user_handoff_memory_gib = 1
 # Fallback for commands without a measured memory estimate in heavy.toml.
 default_job_gib = 4
 # Defaults to one concurrent job per logical CPU available to the scheduler,

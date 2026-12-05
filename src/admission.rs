@@ -1,6 +1,9 @@
 //! See docs/scheduler-redesign.md.
 
-use crate::host::{CpuSample, CpuTopology, HostSnapshot};
+use crate::{
+    config,
+    host::{CpuSample, CpuTopology, HostSnapshot},
+};
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -31,11 +34,40 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Reservation {
-    pub active: bool,
-    pub holds_admission: bool,
-    pub extra_ram_bytes: u64,
+    pub cpus: f64,
+    pub memory_bytes: u64,
+}
+
+impl Reservation {
+    pub fn new(config: &config::Config, cpus: usize, memory_bytes: u64) -> Self {
+        Self {
+            cpus: cpus as f64 * config.user_reserve_cpu_fraction,
+            memory_bytes: (memory_bytes as f64 * config.user_reserve_memory_fraction) as u64,
+        }
+    }
+
+    pub fn description(self) -> String {
+        let cpu_unit = if self.cpus == 1. { "CPU" } else { "CPUs" };
+        format!(
+            "{} {cpu_unit} / {} GiB reserved for user",
+            gib_text(self.cpus),
+            gib_text(self.memory_bytes as f64 / GIB)
+        )
+    }
+
+    fn cpu_limit(self, cpus: usize) -> Option<f64> {
+        (self.cpus > 0.).then_some(cpus as f64 - self.cpus)
+    }
+
+    fn reason(self, shortfall: Option<f64>) -> WaitReason {
+        WaitReason::new(
+            format!("waiting: {}", self.description()),
+            "user_reservation",
+            shortfall,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +97,7 @@ pub struct AdmissionInput<'a> {
     pub host: &'a HostSnapshot,
     /// Empty when neither held nor foreground-blocked.
     pub hold_reason: &'a str,
-    pub reservation: Reservation,
+    pub reservation: Option<Reservation>,
     pub outside: OutsideResources,
     pub running: &'a [RunningJob],
     pub allowed_cpus: &'a BTreeSet<usize>,
@@ -148,7 +180,7 @@ pub fn memory_reason(
     host: &HostSnapshot,
     need: f64,
     outside_growth_bytes: u64,
-    extra_host_bytes: u64,
+    user: Option<(Reservation, u64)>,
     committed_gib: f64,
 ) -> Result<Option<WaitReason>, String> {
     let need_bytes = need * GIB;
@@ -176,7 +208,7 @@ pub fn memory_reason(
     let reserve = cfg
         .desktop_reserve_floor_gib
         .max(outside_growth_bytes as f64 / GIB);
-    let required = need + reserve + extra_host_bytes as f64 / GIB + unspent / GIB;
+    let required = need + reserve + unspent / GIB;
     if available < required {
         return Ok(Some(WaitReason::new(
             format!(
@@ -198,12 +230,17 @@ pub fn memory_reason(
         }
     }
     let avg = host.memory_some_avg10;
-    Ok((avg >= cfg.memory_some_avg10_limit).then(|| {
-        WaitReason::new(
+    if avg >= cfg.memory_some_avg10_limit {
+        return Ok(Some(WaitReason::new(
             format!("host memory pressure {avg:.1}%"),
             "memory_pressure",
             None,
-        )
+        )));
+    }
+    Ok(user.and_then(|(reservation, outside_memory)| {
+        let extra = reservation.memory_bytes.saturating_sub(outside_memory) as f64 / GIB;
+        let shortfall = required + extra - available;
+        (shortfall > 0.).then(|| reservation.reason(Some(shortfall)))
     }))
 }
 
@@ -229,9 +266,10 @@ pub fn cpu_load(before: &CpuSample, after: &CpuSample) -> (f64, f64) {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OutsideResources {
-    smoothed_cpus: f64,
+    pub smoothed_cpus: f64,
     reserved_cpus: f64,
     memory_growth: u64,
+    pub memory_bytes: u64,
 }
 
 impl OutsideResources {
@@ -239,20 +277,15 @@ impl OutsideResources {
         (self.reserved_cpus > 0.).then(|| (cpus as f64 - self.reserved_cpus).max(1.))
     }
 
-    pub fn batch_cpu_limit(
-        self,
-        cpus: usize,
-        explicit_cpu: Option<f64>,
-        holds_admission: bool,
-    ) -> Option<f64> {
+    pub fn batch_cpu_limit(self, cpus: usize, reservation: Option<Reservation>) -> Option<f64> {
         [
             self.cpu_limit(cpus),
-            explicit_cpu.map(|reserved| (cpus as f64 - reserved).max(0.1)),
-            holds_admission.then_some(1.),
+            reservation.and_then(|r| r.cpu_limit(cpus)),
         ]
         .into_iter()
         .flatten()
         .reduce(f64::min)
+        .map(|limit| limit.max(0.1))
     }
 
     fn slot_limit(self, cpus: usize) -> Option<usize> {
@@ -277,9 +310,20 @@ pub struct OutsideUsage {
     above_tolerance_seconds: f64,
     memory: VecDeque<(f64, u64)>,
     pub resources: OutsideResources,
+    pub raw_cpus: Option<f64>,
 }
 
 impl OutsideUsage {
+    pub fn has_sample(&self) -> bool {
+        self.previous.is_some()
+    }
+
+    pub fn seed_cpu(&mut self, outside_cpus: f64, tolerance: f64) {
+        self.resources.smoothed_cpus = outside_cpus;
+        self.resources.reserved_cpus = (outside_cpus - tolerance).max(0.);
+        self.above_tolerance_seconds = 0.;
+    }
+
     pub fn observe(
         &mut self,
         now: f64,
@@ -308,6 +352,8 @@ impl OutsideUsage {
             .max()
             .unwrap_or(outside_memory);
         self.resources.memory_growth = peak - outside_memory;
+        self.resources.memory_bytes = outside_memory;
+        self.raw_cpus = None;
 
         let before = self.previous.replace((now, host.cpus.clone(), batch_usec));
         let Some((then, cpus, previous_usec)) = before else {
@@ -334,6 +380,7 @@ impl OutsideUsage {
         }
         let (host_busy, _) = cpu_load(&cpus, &host.cpus);
         let outside = (host_busy - batch_delta as f64 / (elapsed * 1e6)).max(0.);
+        self.raw_cpus = Some(outside);
         let weight = -(-elapsed / window_seconds).exp_m1();
         let resources = &mut self.resources;
         resources.smoothed_cpus += weight * (outside - resources.smoothed_cpus);
@@ -429,37 +476,22 @@ fn evaluate(
     earlier_quiet: bool,
 ) -> JobDecision {
     let mut quiet_window = job.quiet_window.clone();
-    let reservation = input.reservation;
     let early_gate = || {
         if !input.hold_reason.is_empty() {
             return Ok(Some(WaitReason::plain(input.hold_reason)));
         }
-        if reservation.holds_admission {
-            return Ok(Some(WaitReason::new(
-                "waiting: workstation reserved for user".into(),
-                "user_reservation",
-                None,
-            )));
-        }
         if let Some(reason) = order_reason(job.quiet, running, earlier_quiet) {
             return Ok(Some(WaitReason::plain(reason)));
         }
-        if job.quiet && reservation.active {
-            return Ok(Some(WaitReason::plain(
-                "quiet benchmark waiting for user reservation",
-            )));
+        if let Some(reservation) = input.reservation.filter(|_| job.quiet) {
+            return Ok(Some(reservation.reason(None)));
         }
-        let extra = if reservation.active {
-            reservation.extra_ram_bytes
-        } else {
-            0
-        };
         memory_reason(
             input.config,
             input.host,
             job.memory_gib,
             input.outside.memory_growth,
-            extra,
+            input.reservation.map(|r| (r, input.outside.memory_bytes)),
             running.iter().map(|job| job.memory_gib).sum(),
         )
     };
@@ -512,16 +544,50 @@ fn configured_slot_limit(input: &AdmissionInput<'_>) -> usize {
 }
 
 pub fn slot_limit(input: &AdmissionInput<'_>) -> usize {
-    let cap = configured_slot_limit(input);
-    input
-        .outside
-        .slot_limit(input.allowed_cpus.len())
-        .map_or(cap, |outside| outside.min(cap))
+    let (user, outside) = resource_slot_limits(input);
+    user.into_iter()
+        .chain(outside)
+        .fold(configured_slot_limit(input), usize::min)
+}
+
+fn resource_slot_limits(input: &AdmissionInput<'_>) -> (Option<usize>, Option<usize>) {
+    let cpus = input.allowed_cpus.len();
+    (
+        input
+            .reservation
+            .and_then(|r| r.cpu_limit(cpus))
+            .map(|limit| limit.floor() as usize),
+        input.outside.slot_limit(cpus),
+    )
+}
+
+fn slot_reason(
+    input: &AdmissionInput<'_>,
+    occupied: usize,
+    configured: usize,
+) -> Option<WaitReason> {
+    let (user, outside) = resource_slot_limits(input);
+    if let Some(cap) = user
+        && cap <= outside.unwrap_or(usize::MAX)
+        && cap <= configured
+        && occupied >= cap
+    {
+        return input.reservation.map(|r| r.reason(None));
+    }
+    if outside.is_some_and(|cap| cap < configured && occupied >= cap) {
+        return Some(input.outside.cpu_reason());
+    }
+    (occupied >= configured).then(|| {
+        WaitReason::new(
+            "waiting for an available job slot".into(),
+            "max_parallel",
+            None,
+        )
+    })
 }
 
 pub fn admit(input: &AdmissionInput<'_>, waiting: &[WaitingJob]) -> Vec<JobDecision> {
-    let cap = slot_limit(input);
-    let outside_limited = cap < configured_slot_limit(input);
+    let configured = configured_slot_limit(input);
     let mut running = input.running.to_vec();
     let mut earlier_quiet = false;
     waiting
@@ -529,20 +595,14 @@ pub fn admit(input: &AdmissionInput<'_>, waiting: &[WaitingJob]) -> Vec<JobDecis
         .map(|job| {
             let mut result = evaluate(input, job, &running, earlier_quiet);
             if let Decision::Launch { pin_cpu } = result.decision {
-                if running.len() < cap {
+                if let Some(reason) = slot_reason(input, running.len(), configured) {
+                    result.decision = Decision::Wait(reason);
+                } else {
                     running.push(RunningJob {
                         memory_gib: job.memory_gib,
                         quiet: job.quiet,
                         pin_cpu,
                     });
-                } else if outside_limited {
-                    result.decision = Decision::Wait(input.outside.cpu_reason());
-                } else {
-                    result.decision = Decision::Wait(WaitReason::new(
-                        "waiting for an available job slot".into(),
-                        "max_parallel",
-                        None,
-                    ));
                 }
             }
             earlier_quiet |= job.quiet && matches!(result.decision, Decision::Wait(_));
@@ -554,18 +614,12 @@ pub fn admit(input: &AdmissionInput<'_>, waiting: &[WaitingJob]) -> Vec<JobDecis
 /// Evaluate the first waiting job without the configured job cap or changes to its stored window.
 pub fn extra_slot(input: &AdmissionInput<'_>, waiting: &[WaitingJob]) -> Option<Decision> {
     let decision = evaluate(input, waiting.first()?, input.running, false).decision;
-    Some(
-        if matches!(decision, Decision::Launch { .. })
-            && input
-                .outside
-                .slot_limit(input.allowed_cpus.len())
-                .is_some_and(|cap| input.running.len() >= cap)
-        {
-            Decision::Wait(input.outside.cpu_reason())
-        } else {
-            decision
-        },
-    )
+    if matches!(decision, Decision::Launch { .. })
+        && let Some(reason) = slot_reason(input, input.running.len(), usize::MAX)
+    {
+        return Some(Decision::Wait(reason));
+    }
+    Some(decision)
 }
 
 #[cfg(test)]
@@ -616,8 +670,10 @@ mod tests {
             batch_used_bytes: 1 << 30,
             ..HostSnapshot::default()
         };
-        assert_eq!(memory_reason(&cfg, &host, 4., 0, 0, 4.), Ok(None));
-        let reason = memory_reason(&cfg, &host, 4., 0, 0, 8.).unwrap().unwrap();
+        assert_eq!(memory_reason(&cfg, &host, 4., 0, None, 4.), Ok(None));
+        let reason = memory_reason(&cfg, &host, 4., 0, None, 8.)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             reason.message,
             "16.0 GiB available; 17.0 GiB needed including desktop reserve"
@@ -638,7 +694,9 @@ mod tests {
             }],
             ..HostSnapshot::default()
         };
-        let reason = memory_reason(&cfg, &host, 3., 0, 0, 0.).unwrap().unwrap();
+        let reason = memory_reason(&cfg, &host, 3., 0, None, 0.)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             reason.message,
             "waiting for 3 GiB under batch.slice/memory.high"
@@ -646,13 +704,13 @@ mod tests {
         assert_eq!(reason.category, "batch.slice/memory.high");
         assert_eq!(reason.shortfall_gib, Some(1.));
         assert_eq!(
-            memory_reason(&cfg, &host, 8., 0, 0, 0.).unwrap_err(),
+            memory_reason(&cfg, &host, 8., 0, None, 0.).unwrap_err(),
             "8 GiB request cannot fit under batch.slice/memory.max"
         );
         host.cgroups.clear();
         host.memory_some_avg10 = cfg.memory_some_avg10_limit;
         assert_eq!(
-            memory_reason(&cfg, &host, 3., 0, 0, 0.)
+            memory_reason(&cfg, &host, 3., 0, None, 0.)
                 .unwrap()
                 .unwrap()
                 .category,
@@ -699,7 +757,7 @@ mod tests {
             config: &config,
             host: &host,
             hold_reason: "",
-            reservation: Reservation::default(),
+            reservation: None,
             outside: usage.resources,
             running: &[],
             allowed_cpus: &cpus,
@@ -749,9 +807,15 @@ mod tests {
             admit(&input, &waiting)[0].decision,
             Decision::Launch { .. }
         ));
-        assert_eq!(usage.resources.batch_cpu_limit(4, None, false), Some(1.));
+        assert_eq!(usage.resources.batch_cpu_limit(4, None), Some(1.));
         assert_eq!(
-            usage.resources.batch_cpu_limit(16, Some(10.), false),
+            usage.resources.batch_cpu_limit(
+                16,
+                Some(Reservation {
+                    cpus: 10.,
+                    memory_bytes: 0
+                })
+            ),
             Some(6.)
         );
     }
@@ -762,23 +826,20 @@ mod tests {
         observe_cpu(&mut usage, 0, &[0; 32], 0);
         observe_cpu(&mut usage, 2, &[200; 32], 0);
         assert!(usage.resources.smoothed_cpus > 1.5);
-        assert_eq!(usage.resources.batch_cpu_limit(32, None, false), None);
+        assert_eq!(usage.resources.batch_cpu_limit(32, None), None);
         observe_cpu(&mut usage, 4, &[200; 32], 0);
-        assert_eq!(usage.resources.batch_cpu_limit(32, None, false), None);
+        assert_eq!(usage.resources.batch_cpu_limit(32, None), None);
         for seconds in (6..=124).step_by(2) {
             observe_cpu(&mut usage, seconds, &[200 + (seconds - 4) * 25; 32], 0);
         }
-        let reduced = usage.resources.batch_cpu_limit(32, None, false).unwrap();
+        let reduced = usage.resources.batch_cpu_limit(32, None).unwrap();
         assert!((25.5..26.).contains(&reduced));
         // A small change leaves the applied quota alone.
         observe_cpu(&mut usage, 126, &[3_254; 32], 0);
-        assert_eq!(
-            usage.resources.batch_cpu_limit(32, None, false),
-            Some(reduced)
-        );
+        assert_eq!(usage.resources.batch_cpu_limit(32, None), Some(reduced));
         // A single idle interval is not enough to remove the quota.
         observe_cpu(&mut usage, 128, &[3_254; 32], 0);
-        assert!(usage.resources.batch_cpu_limit(32, None, false).is_some());
+        assert!(usage.resources.batch_cpu_limit(32, None).is_some());
         for seconds in (130..=200).step_by(2) {
             observe_cpu(
                 &mut usage,
@@ -789,7 +850,7 @@ mod tests {
         }
         // Batch time above host time is clamped to zero outside activity.
         assert!(usage.resources.smoothed_cpus >= 0.);
-        assert_eq!(usage.resources.batch_cpu_limit(32, None, false), None);
+        assert_eq!(usage.resources.batch_cpu_limit(32, None), None);
     }
 
     #[test]
@@ -809,7 +870,7 @@ mod tests {
         assert_eq!(usage.resources.memory_growth, 5 << 30);
         let mut config = Config::default();
         let required =
-            |config: &Config, growth| memory_reason(config, &host, 16., growth, 0, 0.).unwrap();
+            |config: &Config, growth| memory_reason(config, &host, 16., growth, None, 0.).unwrap();
         assert_eq!(
             required(&config, usage.resources.memory_growth)
                 .unwrap()
@@ -852,7 +913,7 @@ mod tests {
             &host,
             22.,
             usage.resources.memory_growth,
-            0,
+            None,
             0.,
         )
         .unwrap()
@@ -961,7 +1022,7 @@ mod tests {
             config: &cfg,
             host: &host,
             hold_reason: "",
-            reservation: Reservation::default(),
+            reservation: None,
             outside: OutsideResources::default(),
             running: &[],
             allowed_cpus: &BTreeSet::from([0, 1, 2, 3, 4]),
@@ -993,89 +1054,110 @@ mod tests {
     }
 
     #[test]
-    fn timeline_extra_slot_and_user_reservation() {
-        let cfg = Config {
-            max_parallel: Some(1),
-            ..Config::default()
-        };
+    fn half_reservation_fits_cpu_slots_until_they_fill() {
+        let cfg = Config::default();
         let host = HostSnapshot {
-            mem_available_bytes: 16 << 30,
+            mem_total_bytes: 32 << 30,
+            mem_available_bytes: 24 << 30,
             ..HostSnapshot::default()
         };
-        let allowed = BTreeSet::from([0, 1]);
-        let running = [RunningJob {
-            memory_gib: 4.,
-            quiet: false,
-            pin_cpu: None,
-        }];
-        let topology = CpuTopology::default();
-        let mut job = WaitingJob {
-            id: 2,
-            memory_gib: 4.,
-            quiet: false,
-            pin_cpu: None,
-            quiet_window: QuietWindow::default(),
-        };
+        let cpus = (0..16).collect();
+        let running = vec![
+            RunningJob {
+                memory_gib: 0.5,
+                quiet: false,
+                pin_cpu: None
+            };
+            7
+        ];
+        let reservation = Reservation::new(&config::Config::default(), 16, host.mem_total_bytes);
         let mut input = AdmissionInput {
             config: &cfg,
             host: &host,
             hold_reason: "",
-            reservation: Reservation::default(),
+            reservation: Some(reservation),
             outside: OutsideResources::default(),
             running: &running,
-            allowed_cpus: &allowed,
-            topology: &topology,
+            allowed_cpus: &cpus,
+            topology: &CpuTopology::default(),
             now: 0.,
             generation: "",
         };
-        assert!(
-            matches!(&admit(&input, std::slice::from_ref(&job))[0].decision, Decision::Wait(r) if r.category == "max_parallel")
-        );
+        let waiting: Vec<_> = (1..=2)
+            .map(|id| WaitingJob {
+                id,
+                memory_gib: 1.,
+                quiet: false,
+                pin_cpu: None,
+                quiet_window: QuietWindow::default(),
+            })
+            .collect();
+        assert_eq!(slot_limit(&input), 8);
+        let decisions = admit(&input, &waiting);
+        assert_eq!(decisions[0].decision, Decision::Launch { pin_cpu: None });
+        let reason = reservation.reason(None);
+        assert_eq!(reason.message, "waiting: 8 CPUs / 16 GiB reserved for user");
+        assert_eq!(reason.category, "user_reservation");
+        assert_eq!(decisions[1].decision, Decision::Wait(reason.clone()));
+        let already_running = vec![running[0].clone(); 9];
+        input.running = &already_running;
+        assert_eq!(extra_slot(&input, &waiting), Some(Decision::Wait(reason)));
         assert_eq!(
-            extra_slot(&input, std::slice::from_ref(&job)),
+            input.outside.batch_cpu_limit(16, input.reservation),
+            Some(8.)
+        );
+        input.reservation = None;
+        assert_eq!(
+            extra_slot(&input, &waiting),
             Some(Decision::Launch { pin_cpu: None })
         );
-        input.reservation = Reservation {
-            active: true,
-            holds_admission: false,
-            extra_ram_bytes: 8 << 30,
+        assert_eq!(input.outside.batch_cpu_limit(16, input.reservation), None);
+    }
+
+    #[test]
+    fn half_reservation_adds_ram_headroom_and_credits_current_outside_usage() {
+        let cfg = Config::default();
+        let mut host = HostSnapshot {
+            mem_total_bytes: 32 << 30,
+            mem_available_bytes: 24 << 30,
+            batch_used_bytes: 4 << 30,
+            batch_non_file_bytes: 4 << 30,
+            ..HostSnapshot::default()
         };
-        assert!(
-            matches!(extra_slot(&input, std::slice::from_ref(&job)), Some(Decision::Wait(r)) if r.category == "host_memory" && r.shortfall_gib == Some(1.))
-        );
-        input.reservation.holds_admission = true;
-        assert!(
-            matches!(&admit(&input, std::slice::from_ref(&job))[0].decision, Decision::Wait(reason) if reason.category == "user_reservation")
-        );
+        let reservation = Reservation::new(&config::Config::default(), 16, host.mem_total_bytes);
+        let mut usage = OutsideUsage::default();
+        usage.observe(0., &host, None, 1.5, 20.);
+        let check = |host: &HostSnapshot, usage: &OutsideUsage, need| {
+            memory_reason(
+                &cfg,
+                host,
+                need,
+                usage.resources.memory_growth,
+                Some((reservation, usage.resources.memory_bytes)),
+                6.,
+            )
+            .unwrap()
+        };
+        // 4 GiB already outside, 12 GiB still reserved, plus 1 GiB floor and 2 GiB unspent.
+        assert_eq!(check(&host, &usage, 9.), None);
         assert_eq!(
-            input
-                .outside
-                .batch_cpu_limit(input.allowed_cpus.len(), None, true),
-            Some(1.)
+            check(&host, &usage, 10.),
+            Some(reservation.reason(Some(1.)))
         );
-        input.reservation.holds_admission = false;
+        host.mem_available_bytes -= 4 << 30;
+        usage.observe(1., &host, None, 1.5, 20.);
+        assert_eq!(check(&host, &usage, 9.), None);
         assert_eq!(
-            input
-                .outside
-                .batch_cpu_limit(input.allowed_cpus.len(), None, false),
-            None
+            check(&host, &usage, 10.),
+            Some(reservation.reason(Some(1.)))
         );
-        input.running = &[];
-        job.quiet = true;
-        assert!(
-            matches!(extra_slot(&input, std::slice::from_ref(&job)), Some(Decision::Wait(r)) if r.message == "quiet benchmark waiting for user reservation")
-        );
-        input.reservation = Reservation::default();
-        assert!(
-            matches!(extra_slot(&input, std::slice::from_ref(&job)), Some(Decision::Wait(r)) if r.message == "waiting for quiet CPU window")
-        );
-        let quiet_running = [RunningJob {
-            quiet: true,
-            ..running[0].clone()
-        }];
-        input.running = &quiet_running;
-        assert!(
-            matches!(extra_slot(&input, &[job]), Some(Decision::Wait(r)) if r.message == "quiet benchmark running")
-        );
+        host.mem_available_bytes = 10 << 30;
+        usage.observe(2., &host, None, 1.5, 20.);
+        assert_eq!(check(&host, &usage, 7.), None);
+        assert_eq!(check(&host, &usage, 8.).unwrap().category, "host_memory");
+        host.mem_available_bytes = 24 << 30;
+        usage.observe(3., &host, None, 1.5, 20.);
+        // The adaptive reserve is still applied in addition to the user budget.
+        assert_eq!(check(&host, &usage, 1.), Some(reservation.reason(Some(5.))));
     }
 }

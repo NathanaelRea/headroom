@@ -28,18 +28,20 @@ Add `when_env` to a rule in `~/.config/headroom/heavy.toml` to require exact val
 
 Headroom measures outside CPU and RAM use automatically, including commands run directly. Sustained CPU load outside the batch slice reduces both job concurrency and the batch CPU quota. The RAM reserve adapts to recent outside usage.
 
-Use `hr user` before starting a game or other demanding task. It holds all new admissions and limits running jobs to one CPU across the batch slice. Running jobs keep running and retain their RAM. `hr status` shows the remaining time.
+Use `hr user` before starting a game or other demanding task. By default, it reserves half the logical CPUs available to the scheduler and half of physical RAM. New jobs can start within the remaining CPU slots and RAM headroom. Running jobs retain their RAM and share the reduced batch CPU quota. Headroom credits RAM already used outside the batch toward the reservation and keeps the usual desktop reserve on top. `hr status` shows the reserved CPUs and GiB, time remaining, and measured outside load.
+
+A timed reservation ends when an unsmoothed outside CPU sample rises by at least half a CPU above both the tolerance and the starting level, or when outside memory grows by the configured threshold from the starting level. Headroom applies the measured CPU excess immediately, then resumes normal smoothing and adaptive RAM reservation. The duration sets the maximum wait for this hand-off.
 
 | Command | Effect |
 |---|---|
-| `hr user` | Reserve the workstation for 30 minutes. |
-| `hr user 1h` | Reserve it for a custom duration. Suffixes are `s`, `m`, and `h`. Bare numbers are minutes. |
+| `hr user` | Reserve CPU and RAM for up to 30 minutes. |
+| `hr user 1h` | Set a custom maximum duration. Suffixes are `s`, `m`, and `h`. Bare numbers are minutes. |
 | `hr user --pid 12345` | Track a running process until it exits. |
 | `hr user -- blender scene.blend` | Launch and track this process until it exits. |
 | `hr user off` | Release all user reservations early. |
 | `hr foreground -- COMMAND` | Hold new queued jobs for the command's lifetime. |
 
-Explicit tracking gives the process an initial budget of half the CPUs and a quarter of available RAM while it gathers usage samples. It then adjusts the batch CPU quota from observed CPU time, subject to the automatic limit, and reserves extra RAM for recent RSS growth or a return to its five-minute peak or initial budget. Quiet benchmarks wait for active reservations. Each request tracks one process including its threads. Multiple requests for the same process share a usage measurement. Headroom checks PID and kernel start time together to handle PID reuse.
+Explicit tracking uses the same initial CPU and RAM budget. For `--pid`, the hand-off occurs when the process uses CPU time, grows its RSS, or already has RSS at or above the memory threshold. With `-- COMMAND`, it occurs when Headroom sees the launched command using resources. After the hand-off, the normal outside-load limits apply and status continues to show the tracked process until it exits. An exit before hand-off releases the initial reservation. Quiet benchmarks wait during the reservation phase. Each request tracks one process including its threads. Headroom checks PID and kernel start time together to handle PID reuse.
 
 For Steam, use `"$HOME/.local/bin/hr" user -- %command%` as a title's launch option. If a launcher hands off and exits, track the PID of the process that stays alive.
 
@@ -79,13 +81,16 @@ Poll status with the returned ID across command timeouts. `wait` returns the job
 
 The scheduler samples host CPU activity and subtracts CPU time charged to the batch slice over the same interval. It smooths the result and subtracts sustained use above the tolerance from the CPUs available to the batch. The admission limit rounds down to whole jobs. Brief bursts leave capacity alone. The quota adjusts as smoothed load changes and returns to its configured value when outside load drops.
 
-Outside RAM use is host used memory minus the batch slice's `memory.current`. Admission keeps the larger of the reserve floor or the difference between the last five minutes' outside usage peak and its current value. Host MemAvailable already reflects current outside use.
+Outside RAM use is host used memory minus the batch slice's non-file memory. Admission keeps the larger of the reserve floor or the difference between the last five minutes' outside usage peak and its current value. Host MemAvailable already reflects current outside use.
 
 | `config.toml` key | Default | Effect |
 |---|---|---|
 | `outside_cpu_tolerance` | 1.5 | Logical CPUs of outside load to tolerate. |
 | `outside_cpu_window_seconds` | 20 | Time constant for the outside CPU moving average. |
 | `desktop_reserve_floor_gib` | 1 | Minimum GiB to keep available for outside work. An existing `desktop_reserve_gib` supplies the floor when the new key is absent. |
+| `user_reserve_cpu_fraction` | 0.5 | Fraction of the scheduler's logical CPUs reserved before hand-off, from 0 to 1. Admission rounds the remaining CPU slots down. |
+| `user_reserve_memory_fraction` | 0.5 | Fraction of physical RAM reserved before hand-off, from 0 to 1. |
+| `user_handoff_memory_gib` | 1 | Outside RAM growth in GiB that ends a timed reservation. Also the RSS threshold for an already resident tracked PID. |
 
 ## Operations
 

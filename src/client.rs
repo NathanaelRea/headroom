@@ -7,7 +7,7 @@ headroom history [--quiet] [--details | --json]  Show recorded commands and wait
 headroom foreground -- COMMAND [ARGS...] | hold | resume
 headroom timeline [--json]         Review shared scheduler samples and extra-slot opportunities.
 headroom shims                     Link shims for the programs named in heavy.toml.
-hr user [DURATION | off]           Reserve the workstation for 30m by default, or release it.
+hr user [DURATION | off]           Reserve CPU and RAM until outside load rises or time runs out (default 30m).
 hr user --pid PID | -- COMMAND     Share the machine until the selected process exits.
 hr is short for headroom. Submissions print a job ID. Nested submissions run inline.
 wait exits with the job's code, or 124 if --timeout elapses first (the job keeps running)."#;
@@ -111,7 +111,7 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
                 &shim_path(),
             )?);
         }
-        ["_watch"] => user_work::watch(&paths.control)?,
+        ["_watch"] => user_work::watch(&paths.control, &paths.config)?,
         ["_watch-cleanup"] => {
             if user_work::requests(&paths.control)?.is_empty() {
                 match fs::remove_file(paths.control.join("observed")) {

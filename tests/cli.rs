@@ -2,7 +2,7 @@ use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::{Child, Command, Output},
+    process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
@@ -66,7 +66,11 @@ impl Instance {
     }
 
     fn start_at(&mut self, binary: &Path) {
-        self.daemon = Some(self.command_at(binary).arg("_daemon").spawn().unwrap());
+        self.start_daemon(self.command_at(binary));
+    }
+
+    fn start_daemon(&mut self, mut command: Command) {
+        self.daemon = Some(command.arg("_daemon").spawn().unwrap());
         eventually(|| self.root.join("run/sock").exists());
     }
 
@@ -84,6 +88,21 @@ impl Instance {
 
     fn watcher(&self) -> String {
         format!("{}-watch.service", self.name)
+    }
+
+    fn start_watcher(&self) {
+        let mut watcher = Command::new("systemd-run");
+        watcher.args([
+            "--user",
+            "--quiet",
+            "--slice=background.slice",
+            "--unit",
+            &self.watcher(),
+        ]);
+        for (name, value) in self.environment() {
+            watcher.arg(format!("--setenv={name}={}", value.display()));
+        }
+        success(watcher.args([HR, "_watch"]).output().unwrap());
     }
 }
 
@@ -134,16 +153,32 @@ fn hold_blocks_until_resume() {
 }
 
 #[test]
-fn timed_user_reservation_holds_admission_and_throttles_running_jobs() {
+fn timed_user_reservation_limits_admission_and_throttles_running_jobs() {
+    let mut allowed = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    let result = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut allowed) };
+    assert_eq!(result, 0);
+    let cpus: Vec<_> = (0..libc::CPU_SETSIZE as usize)
+        .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &allowed) })
+        .take(2)
+        .map(|cpu| cpu.to_string())
+        .collect();
+    if cpus.len() < 2 {
+        return;
+    }
+
     let mut instance = Instance::new();
     let config = instance.root.join("config/config.toml");
     let contents = fs::read_to_string(&config).unwrap();
     fs::write(
         config,
-        format!("{contents}outside_cpu_tolerance = 100000\n"),
+        format!("{contents}outside_cpu_tolerance = 100000\nuser_handoff_memory_gib = 100000\n"),
     )
     .unwrap();
-    instance.start();
+    let mut daemon = Command::new("taskset");
+    daemon
+        .args(["--cpu-list", &cpus.join(","), HR])
+        .envs(instance.environment());
+    instance.start_daemon(daemon);
     let running = success(instance.run(&["--", "/bin/sleep", "60"]));
     let running = running.trim();
     eventually(|| success(instance.run(&["status", running])).contains("Executing"));
@@ -168,20 +203,31 @@ fn timed_user_reservation_holds_admission_and_throttles_running_jobs() {
     let (_, period) = original.trim().split_once(' ').unwrap();
     let one_cpu = format!("{period} {period}");
 
-    success(instance.run(&["user", "4s"]));
+    success(instance.run(&["user", "6s"]));
     let queued = instance.submit();
     eventually(|| {
         let status = success(instance.run(&["status"]));
         status.contains("remaining")
-            && status.contains("workstation reserved for user")
+            && status.contains("User reservation: 1 CPU /")
+            && status.contains("waiting: 1 CPU /")
             && fs::read_to_string(&quota).unwrap().trim() == one_cpu
     });
     assert_eq!(instance.wait(running, "0.2").status.code(), Some(124));
     assert_eq!(instance.wait(&queued, "0.2").status.code(), Some(124));
     success(instance.wait(&queued, "10"));
     assert_eq!(fs::read_to_string(&quota).unwrap(), original);
+    assert!(success(instance.run(&["status", running])).contains("Executing"));
 
     success(instance.run(&["user"]));
+    let queued = instance.submit();
+    assert_eq!(instance.wait(&queued, "0.2").status.code(), Some(124));
+    success(instance.run(&["cancel", running]));
+    success(instance.wait(&queued, "10"));
+    assert!(success(instance.run(&["status"])).contains("User reservation:"));
+
+    let running = success(instance.run(&["--", "/bin/sleep", "60"]));
+    let running = running.trim();
+    eventually(|| success(instance.run(&["status", running])).contains("Executing"));
     let queued = instance.submit();
     assert_eq!(instance.wait(&queued, "0.2").status.code(), Some(124));
     success(instance.run(&["user", "off"]));
@@ -246,18 +292,7 @@ fn user_pid_reservation_appears_and_clears() {
     assert!(
         success(instance.run(&["user", "--pid", &pid])).contains(&format!("Tracking PID {pid}"))
     );
-    let mut watcher = Command::new("systemd-run");
-    watcher.args([
-        "--user",
-        "--quiet",
-        "--slice=background.slice",
-        "--unit",
-        &instance.watcher(),
-    ]);
-    for (name, value) in instance.environment() {
-        watcher.arg(format!("--setenv={name}={}", value.display()));
-    }
-    success(watcher.args([HR, "_watch"]).output().unwrap());
+    instance.start_watcher();
     eventually(|| {
         success(instance.run(&["status"]))
             .lines()
@@ -269,6 +304,32 @@ fn user_pid_reservation_appears_and_clears() {
     );
     let status = success(instance.run(&["status"]));
     assert!(!status.contains("User process:") && !status.contains("User reservation:"));
+}
+
+#[test]
+fn user_command_hands_off_and_clears_on_exit() {
+    let mut instance = Instance::new();
+    instance.start();
+    let mut process = instance
+        .command()
+        .args(["user", "--", "/bin/sh", "-c", "read -r line || :"])
+        .stdout(Stdio::null())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    eventually(|| success(instance.run(&["status"])).contains("User reservation:"));
+    instance.start_watcher();
+    let pid = format!("({})", process.id());
+    eventually(|| {
+        let status = success(instance.run(&["status"]));
+        status.lines().any(|line| {
+            line.starts_with("User process:") && line.contains(&pid) && line.contains("handed off")
+        }) && !status.contains("User reservation:")
+            && status.contains("Outside load:")
+    });
+    drop(process.stdin.take());
+    assert!(process.wait().unwrap().success());
+    eventually(|| !success(instance.run(&["status"])).contains("User process:"));
 }
 
 #[test]

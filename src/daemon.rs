@@ -352,6 +352,7 @@ struct Daemon<'a> {
     pending_timeline: Option<(Reading, SchedulerState)>,
     last_timeline: Option<Instant>,
     outside: admission::OutsideUsage,
+    handoff: user_work::Handoff,
     usage: HashMap<i64, Usage>,
 }
 
@@ -1084,7 +1085,15 @@ impl Daemon<'_> {
             && self.last_timeline.is_none_or(|then| {
                 reading.clock.duration_since(then) >= Duration::from_millis(1900)
             });
-        if timeline_due {
+        let baseline = self
+            .outside
+            .has_sample()
+            .then_some(user_work::OutsideSample {
+                cpu: self.outside.raw_cpus,
+                memory_bytes: self.outside.resources.memory_bytes,
+            });
+        let tolerance = self.config.outside_cpu_tolerance;
+        if tick {
             let batch_usec = reading.batch.map(|stat| stat.usage_usec).or_else(|| {
                 // An absent slice accounts for no CPU time. A present but unreadable one is unknown.
                 snapshot
@@ -1097,10 +1106,38 @@ impl Daemon<'_> {
                 now,
                 snapshot,
                 batch_usec,
-                self.config.outside_cpu_tolerance,
+                tolerance,
                 self.config.outside_cpu_window_seconds,
             );
         }
+        let sample = user_work::OutsideSample {
+            cpu: self.outside.raw_cpus,
+            memory_bytes: self.outside.resources.memory_bytes,
+        };
+        let mut reservations = user_work::reserved(&self.paths.control, host::wall_time())?;
+        let handoff = self.handoff.update(
+            &self.paths.control,
+            &mut reservations,
+            baseline.unwrap_or(sample),
+            tick.then_some(sample),
+            tolerance,
+            self.config.user_handoff_memory_bytes(),
+        )?;
+        if let Some(cpu) = handoff {
+            self.outside.seed_cpu(cpu, tolerance);
+        }
+        let outside = self.outside.resources;
+        if tick {
+            user_work::OutsideStatus {
+                cpus: outside.smoothed_cpus,
+                memory_bytes: outside.memory_bytes,
+                affinity_cpus: self.cpus.len(),
+            }
+            .write(&self.paths.runtime)?;
+        }
+        let reservation = self.handoff.reserving(&reservations).then(|| {
+            admission::Reservation::new(&self.config, self.cpus.len(), snapshot.mem_total_bytes)
+        });
         let make_waiting = |job: &Job, quiet_window| admission::WaitingJob {
             id: job.id,
             quiet: job.quiet,
@@ -1132,19 +1169,7 @@ impl Daemon<'_> {
             ));
             rows.insert(job.id, job);
         }
-        let reservation = user_work::reserved(&self.paths.control, host::wall_time())?;
-        let holds_admission = reservation
-            .as_ref()
-            .is_some_and(|state| state.hold_until.is_some());
-        let reserved_cpu = reservation.as_ref().and_then(|state| {
-            if state.provisional {
-                Some(state.cpu.max(self.cpus.len() as f64 / 2.0))
-            } else {
-                (!state.names.is_empty()).then_some(state.cpu)
-            }
-        });
-        let outside = self.outside.resources;
-        let quota = outside.batch_cpu_limit(self.cpus.len(), reserved_cpu, holds_admission);
+        let quota = outside.batch_cpu_limit(self.cpus.len(), reservation);
         if let Err(error) =
             user_work::set_batch_quota(&self.paths.control, &self.batch.join("cpu.max"), quota)
             && tick
@@ -1162,11 +1187,7 @@ impl Daemon<'_> {
             },
             host: snapshot,
             hold_reason: control::hold_reason(&self.paths.control)?,
-            reservation: admission::Reservation {
-                active: reservation.is_some(),
-                holds_admission,
-                extra_ram_bytes: reservation.map_or(0, |state| state.extra_ram.max(0) as u64),
-            },
+            reservation,
             outside,
             running: &running,
             allowed_cpus: &self.cpus,
@@ -1335,6 +1356,7 @@ pub async fn run(paths: Paths) -> Fallible<()> {
     let cpus = host::sched_getaffinity(0)?;
     let topology = host::cpu_topology(Path::new("/sys"), &cpus);
     let config = crate::client::load_config(&paths.config).unwrap_or_default();
+    let handoff = user_work::Handoff::load(&paths.control)?;
     let mut daemon = Daemon {
         paths: Arc::new(paths),
         executable,
@@ -1357,6 +1379,7 @@ pub async fn run(paths: Paths) -> Fallible<()> {
         pending_timeline: None,
         last_timeline: None,
         outside: admission::OutsideUsage::default(),
+        handoff,
         usage: HashMap::new(),
     };
     daemon.recover().await?;
