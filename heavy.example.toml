@@ -10,7 +10,8 @@
 # shim in ~/.local/bin. Avoid shells and interpreters there: every call to them would pass
 # through the shim.
 # unless: skip this rule if any glob matches any argument after the program name.
-# memory: admission estimate in GiB (default_job_gib otherwise).
+# memory: starting admission estimate in GiB (default_job_gib otherwise).
+# Headroom learns the estimate after three successful runs with RSS samples.
 # quiet: run alone on an idle machine, for benchmarks. A disturbed sample exits 75.
 # exclusive: a resource name or list of names, such as "gpu" or ["gpu", "worktree"].
 # Jobs sharing a resource run one at a time. "worktree" uses the Git top-level

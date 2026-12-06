@@ -9,6 +9,7 @@ mod control;
 mod daemon;
 mod db;
 mod exec;
+mod history_model;
 mod host;
 mod paths;
 mod proto;

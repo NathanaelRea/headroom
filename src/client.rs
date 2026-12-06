@@ -16,7 +16,7 @@ wait exits with the job's code, or 124 if --timeout elapses first (the job keeps
 use crate::{
     config, control, daemon,
     db::{self, Fallible},
-    exec,
+    exec, history_model,
     paths::{Executable, Paths},
     proto::{self, Payload, Request, Response, Submission},
     status::{self, HistoryFormat},
@@ -470,7 +470,8 @@ fn explain_match(paths: &Paths, options: &[&str]) -> Fallible<i32> {
         config::ShimMatch::Skip(arg) => println!("Skipped by skip list ({arg:?}). Runs directly."),
         config::ShimMatch::Direct => println!("No matching rule. Runs directly."),
         config::ShimMatch::Rule { repo, index, rule } => {
-            let memory = rule_memory(paths, rule)?;
+            let memory =
+                history_model::preview(paths, &rule.identity(repo), rule_memory(paths, rule)?)?;
             let pin = match rule.pin_cpu {
                 None => "none".into(),
                 Some(config::PinCpu::Auto) => "auto".into(),
@@ -485,7 +486,11 @@ fn explain_match(paths: &Paths, options: &[&str]) -> Fallible<i32> {
             if !rule.when_env.is_empty() {
                 println!("  when_env = {:?}", rule.when_env);
             }
-            println!("  memory = {memory} GiB");
+            println!("  memory = {} GiB", memory.gib);
+            println!(
+                "  memory source = {}",
+                history_model::memory_source(memory.sample_runs)
+            );
             println!("  quiet = {}", rule.quiet);
             println!("  pin_cpu = {pin}");
             if !rule.exclusive.is_empty() {
@@ -520,7 +525,7 @@ fn shim(paths: &Paths, name: &str, args: &[&str]) -> Fallible<i32> {
     let mut argv: Vec<_> = std::iter::once(name).chain(args.iter().copied()).collect();
     let environment = caller_env();
     let rules = config::heavy_rules(&paths.config)?;
-    let config::ShimMatch::Rule { rule, .. } = config::classify(
+    let config::ShimMatch::Rule { rule, repo, .. } = config::classify(
         &argv,
         &rules,
         &environment,
@@ -539,6 +544,7 @@ fn shim(paths: &Paths, name: &str, args: &[&str]) -> Fallible<i32> {
         Some(config::PinCpu::Fixed(cpu)) => Some(u32::try_from(cpu)?),
     };
     let mut job = submission(&argv, memory, rule.quiet, pin_cpu, true, &rule.exclusive)?;
+    job.rule_id = Some(rule.identity(repo));
     job.payload.env = environment.into_iter().collect();
     job.payload.raw_env = env::vars_os()
         .filter(|(key, value)| key.to_str().is_none() || value.to_str().is_none())
@@ -577,6 +583,7 @@ fn submission(
             .into_string()
             .map_err(|_| "invalid working directory")?,
         memory_gib,
+        rule_id: None,
         quiet,
         exclusive,
         pin_cpu,

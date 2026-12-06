@@ -117,6 +117,7 @@ pub struct StatusRow {
     pub exit_code: Option<i32>,
     pub oom: bool,
     pub memory_gib: f64,
+    pub memory_sample_runs: Option<i64>,
     pub used_bytes: Option<u64>,
     pub quiet: bool,
     pub exclusive: Vec<String>,
@@ -468,6 +469,11 @@ pub fn render_status(
         }
         if id.is_some() {
             writeln!(out, "{prefix}{command}")?;
+            writeln!(
+                out,
+                "       memory source = {}",
+                crate::history_model::memory_source(row.memory_sample_runs)
+            )?;
             if !note.is_empty() {
                 writeln!(out, "       {}", styled(&note, color, display.color))?;
             }
@@ -572,11 +578,12 @@ pub fn render_live_frame(
 pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
     let db = db::read_only(paths)?;
     // The admission migration added both wait_category and error_message.
-    let (has_category, has_exclusive): (bool, bool) = db.query_row(
-        "SELECT coalesce(max(name='wait_category'),0),coalesce(max(name='exclusive_resources'),0)
+    let (has_category, has_exclusive, has_memory_source): (bool, bool, bool) = db.query_row(
+        "SELECT coalesce(max(name='wait_category'),0),coalesce(max(name='exclusive_resources'),0),
+                coalesce(max(name='memory_sample_runs'),0)
          FROM pragma_table_info('jobs')",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let admission_columns = if has_category {
         "wait_category,error_message"
@@ -588,10 +595,15 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
     } else {
         "'[]'"
     };
+    let memory_source_column = if has_memory_source {
+        "memory_sample_runs"
+    } else {
+        "NULL"
+    };
     let mut query = db.prepare(&format!(
         "SELECT id,state,exit_code,service_result,memory_gib,quiet,pin_cpu,wait_reason,
                 argv,label,cwd,blocking,submitted,started,finished,{admission_columns},
-                {exclusive_column} FROM jobs"
+                {exclusive_column},{memory_source_column} FROM jobs"
     ))?;
     let root = Path::new("/sys/fs/cgroup");
     let uid = rustix::process::getuid().as_raw();
@@ -629,6 +641,7 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
             oom: row.get::<_, Option<String>>(3)?.as_deref() == Some("oom-kill")
                 || row.get::<_, String>(1)? == "oom",
             memory_gib: row.get(4)?,
+            memory_sample_runs: row.get(18)?,
             quiet: row.get(5)?,
             exclusive: serde_json::from_str(&row.get::<_, String>(17)?)?,
             pin_cpu: row.get(6)?,
@@ -1077,6 +1090,7 @@ mod tests {
             exit_code: (id == 3).then_some(1),
             oom: false,
             memory_gib: 4.0,
+            memory_sample_runs: None,
             used_bytes: (id == 1).then_some(2 << 30),
             quiet: id == 2,
             exclusive: Vec::new(),
@@ -1144,6 +1158,7 @@ mod tests {
             exit_code: Some(0),
             oom: id == 6,
             memory_gib: 4.0,
+            memory_sample_runs: None,
             used_bytes: None,
             quiet: id == 8,
             exclusive: Vec::new(),

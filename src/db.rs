@@ -10,6 +10,7 @@ pub struct Job {
     pub state: String,
     pub cwd: String,
     pub memory_gib: f64,
+    pub rule_id: Option<String>,
     pub pin_cpu: Option<u32>,
     pub label: String,
     pub exit_code: Option<i32>,
@@ -92,6 +93,17 @@ pub fn open(paths: &Paths) -> Fallible<Connection> {
         ",
         )?;
     }
+    if version < 5 {
+        migration.execute_batch(
+            "
+            ALTER TABLE jobs ADD COLUMN rule_id TEXT;
+            ALTER TABLE jobs ADD COLUMN memory_sample_runs INTEGER;
+            CREATE INDEX jobs_rule_success ON jobs(rule_id)
+                WHERE rule_id IS NOT NULL AND state='done' AND exit_code=0 AND disturbed=0;
+            INSERT INTO migrations VALUES (5);
+        ",
+        )?;
+    }
     migration.commit()?;
     Ok(db)
 }
@@ -109,11 +121,17 @@ pub fn history_records(db: &Connection) -> rusqlite::Result<Vec<String>> {
         .collect()
 }
 
-pub fn insert(db: &Connection, job: &Submission) -> Fallible<i64> {
+pub fn insert(
+    db: &Connection,
+    job: &Submission,
+    memory: crate::history_model::MemoryEstimate,
+) -> Fallible<i64> {
     Ok(db.query_row(
-        "INSERT INTO jobs(state,argv,cwd,memory_gib,quiet,pin_cpu,label,blocking,exclusive_resources,submitted,log_path)
-         VALUES ('waiting',?,?,?,?,?,?,?,?,unixepoch('subsec'),'') RETURNING id",
-        params![serde_json::to_string(&job.payload.argv)?,job.cwd,job.memory_gib,job.quiet,job.pin_cpu,job.label,job.blocking,serde_json::to_string(&job.exclusive)?],
+        "INSERT INTO jobs(state,argv,cwd,memory_gib,quiet,pin_cpu,label,blocking,exclusive_resources,
+                          rule_id,memory_sample_runs,submitted,log_path)
+         VALUES ('waiting',?,?,?,?,?,?,?,?,?,?,unixepoch('subsec'),'') RETURNING id",
+        params![serde_json::to_string(&job.payload.argv)?,job.cwd,memory.gib,job.quiet,job.pin_cpu,
+                job.label,job.blocking,serde_json::to_string(&job.exclusive)?,job.rule_id,memory.sample_runs],
         |row| row.get(0),
     )?)
 }
@@ -127,7 +145,7 @@ pub fn active(db: &Connection) -> Fallible<Vec<Job>> {
 }
 
 fn select_jobs(db: &Connection, id: Option<i64>, active: bool) -> Fallible<Vec<Job>> {
-    let mut query = db.prepare_cached("SELECT id,state,cwd,pin_cpu,label,exit_code,log_path,memory_gib,blocking,quiet,client_pid,client_start,wait_reason,wait_category,service_result,error_message,disturbed,exclusive_resources FROM jobs WHERE (?1 IS NULL OR id=?1) AND (NOT ?2 OR state IN ('waiting','launching','running')) ORDER BY id")?;
+    let mut query = db.prepare_cached("SELECT id,state,cwd,pin_cpu,label,exit_code,log_path,memory_gib,blocking,quiet,client_pid,client_start,wait_reason,wait_category,service_result,error_message,disturbed,exclusive_resources,rule_id FROM jobs WHERE (?1 IS NULL OR id=?1) AND (NOT ?2 OR state IN ('waiting','launching','running')) ORDER BY id")?;
     let mut rows = query.query(params![id, active])?;
     let mut jobs = Vec::new();
     while let Some(row) = rows.next()? {
@@ -150,6 +168,7 @@ fn select_jobs(db: &Connection, id: Option<i64>, active: bool) -> Fallible<Vec<J
             error_message: row.get(15)?,
             disturbed: row.get(16)?,
             exclusive: serde_json::from_str(&row.get::<_, String>(17)?)?,
+            rule_id: row.get(18)?,
         });
     }
     Ok(jobs)

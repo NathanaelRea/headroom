@@ -27,6 +27,8 @@ pub(crate) struct Submission {
     pub payload: Payload,
     pub cwd: String,
     pub memory_gib: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
     pub quiet: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclusive: Vec<String>,

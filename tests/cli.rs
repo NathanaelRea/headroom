@@ -445,6 +445,7 @@ pin_cpu = "auto"
         "  unless = [\"prepare*\"]",
         "  when_env = {\"BENCH_MODE\": \"measure\"}",
         "  memory = 6 GiB",
+        "  memory source = configured",
         "  quiet = true",
         "  pin_cpu = auto",
     ] {
@@ -484,6 +485,44 @@ pin_cpu = "auto"
     assert_eq!(instance.run(&["match", "--"]).status.code(), Some(2));
     assert!(!checkout.join("ran").exists());
     assert!(!instance.root.join("run").exists());
+}
+
+#[test]
+fn shim_submission_persists_the_learned_estimate() {
+    let mut instance = Instance::new();
+    let heavy = instance.root.join("config/heavy.toml");
+    fs::write(&heavy, "[[command]]\nmatch = ['true']\nmemory = 0.25\n").unwrap();
+    instance.start();
+    let match_rule = || success(instance.run(&["match", "--", "true"]));
+    assert!(match_rule().contains("memory source = configured"));
+    success(instance.run(&["_shim", "true"]));
+
+    let db = rusqlite::Connection::open(instance.root.join("state/scheduler.sqlite3")).unwrap();
+    let rule_id: String = db
+        .query_row("SELECT rule_id FROM jobs WHERE id=1", [], |row| row.get(0))
+        .unwrap();
+    assert!(!rule_id.is_empty());
+    db.execute_batch(r#"
+        BEGIN;
+        INSERT INTO jobs (state,argv,cwd,memory_gib,quiet,label,blocking,submitted,log_path,rule_id,exit_code)
+            SELECT 'done',argv,cwd,memory_gib,quiet,label,blocking,submitted,log_path,rule_id,0
+            FROM jobs CROSS JOIN (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) WHERE id=1;
+        INSERT INTO history SELECT id,'{"mean_rss_bytes":1073741824,"run_seconds":1}'
+            FROM jobs WHERE id BETWEEN 2 AND 4;
+        COMMIT;
+    "#).unwrap();
+    fs::write(&heavy, "[[command]]\nmatch = ['true']\nmemory = 0.5\n").unwrap();
+    assert!(match_rule().contains("memory = 1.25 GiB\n  memory source = learned from 3 runs"));
+    success(instance.run(&["_shim", "true"]));
+    assert!(
+        success(instance.run(&["status", "5"])).contains("memory source = learned from 3 runs")
+    );
+    let saved: f64 = db
+        .query_row("SELECT memory_gib FROM jobs WHERE id=5", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(saved, 1.25);
 }
 
 #[test]

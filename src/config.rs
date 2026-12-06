@@ -179,6 +179,12 @@ pub struct HeavyRule {
 }
 
 impl HeavyRule {
+    pub fn identity(&self, repo: Option<&str>) -> String {
+        // Match order matters. `unless` and `when_env` are sets of predicates.
+        let unless: BTreeSet<_> = self.unless.iter().collect();
+        serde_json::json!([1, repo, self.patterns, unless, self.when_env]).to_string()
+    }
+
     pub fn memory_gib(&self) -> io::Result<Option<f64>> {
         self.memory
             .as_ref()
@@ -810,6 +816,31 @@ mod tests {
                 .to_string()
                 .starts_with("skip")
         );
+    }
+
+    #[test]
+    fn rule_identity_tracks_match_predicates_and_scope() {
+        let raw = table(
+            r#"[[command]]
+               match = ["uv", "run", "bench.py"]
+               unless = ["--setup", "--fast"]
+               when_env = { THREADS = "1", MODE = "test" }
+               memory = 2"#,
+        )
+        .unwrap();
+        let rule = command_rules(&raw).unwrap().pop().unwrap();
+        let mut edited = rule.clone();
+        edited.memory = Some(Value::Integer(8));
+        edited.quiet = true;
+        edited.unless.reverse();
+        let key = rule.identity(Some("example.org/repo"));
+        assert_eq!(key, edited.identity(Some("example.org/repo")));
+        assert_ne!(key, edited.identity(None));
+        edited.patterns.swap(1, 2);
+        assert_ne!(key, edited.identity(Some("example.org/repo")));
+        edited.patterns.swap(1, 2);
+        edited.when_env.insert("THREADS".into(), "2".into());
+        assert_ne!(key, edited.identity(Some("example.org/repo")));
     }
 
     #[test]
