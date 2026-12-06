@@ -1,10 +1,10 @@
 # Headroom
 
-Headroom is a job queue for coding agents that share a machine. It schedules their builds, tests, and benchmarks so they don't fight over CPU and RAM.
+A job queue for coding agents that share a machine.
 
-Agents keep running their normal commands. A shell shim intercepts the ones you list and queues them. When the machine is busy, the command just takes longer to return, with the same output and exit code. Agents don't need to poll, take locks, or coordinate with each other.
+Parallel agents running builds, tests, and benchmarks overload CPU and RAM. Then they burn tokens checking load, rerunning slow benchmarks, and guessing whether a slowdown is real. Headroom queues those commands until there's room. The agent just sees a command that takes longer, with the same output and exit code.
 
-A quiet benchmark waits for the machine to settle and holds queued jobs until it finishes, so its timings stay consistent. It can also be pinned to one logical CPU. Headroom limits queued and running jobs when programs outside the queue keep the CPU busy. It keeps RAM available for those programs based on how much they used recently.
+Quiet jobs (`hr --quiet`) wait for an idle machine and hold the queue while they run, so timings are comparable.
 
 ## Install
 
@@ -14,7 +14,7 @@ Requires x86-64 Linux, a Rust toolchain with Cargo, cgroup v2, and a systemd use
 ./install.sh
 ```
 
-Keep the checkout in place. Re-running the installer restarts an active scheduler. If you rebuild the installed binary directly, the scheduler switches to it when idle. Running jobs keep their own systemd units. Put `~/.local/bin` first in your agent’s PATH so Headroom can catch the commands you list in `~/.config/headroom/heavy.toml`. Run `hr shims` after adding a new program. [Example rules](heavy.example.toml)
+Keep the checkout in place. Re-running the installer restarts an active scheduler. If you rebuild the installed binary directly, the scheduler switches to it when idle. Running jobs keep their own systemd units. Put `~/.local/bin` first in your agent's PATH so Headroom can catch the commands you list in `~/.config/headroom/heavy.toml`. Run `hr shims` after adding a new program. [Example rules](heavy.example.toml)
 
 ## Use
 
