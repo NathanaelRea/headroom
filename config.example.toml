@@ -1,6 +1,10 @@
 # Minimum free GiB for outside work. The reserve grows to cover the gap to its
-# five-minute memory peak when that gap exceeds this floor.
+# recent outside memory peak when that gap exceeds this floor.
 desktop_reserve_floor_gib = 1
+# How long a recent outside memory peak keeps raising the desktop reserve.
+# A shorter window frees memory sooner after outside work ends.
+# A longer window protects bursty outside work.
+outside_memory_window_seconds = 300
 # Outside CPU load up to this many logical CPUs is tolerated.
 outside_cpu_tolerance = 1.5
 # Time constant in seconds for smoothing outside CPU load.
