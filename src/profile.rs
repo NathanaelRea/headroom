@@ -1,7 +1,7 @@
 //! Bounded per-attempt samples and summaries.
 use serde::{Deserialize, Serialize};
 
-const MAX_POINTS: usize = 300;
+const MAX_POINTS: usize = 1800;
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct Profile {
