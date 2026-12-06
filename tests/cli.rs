@@ -399,6 +399,136 @@ fn shell_shim_passes_through_outside_agents_and_inside_jobs() {
 }
 
 #[test]
+fn match_explains_repo_and_global_rules_without_running_the_command() {
+    let instance = Instance::new();
+    let checkout = instance.root.join("checkout");
+    let git_dir = checkout.join(".git");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::write(
+        git_dir.join("config"),
+        "[remote \"origin\"]\n    url = git@github.com:owner/strut.git\n",
+    )
+    .unwrap();
+    let heavy = instance.root.join("config/heavy.toml");
+    fs::write(
+        &heavy,
+        r#"
+[[command]]
+match = ["sh", "-c"]
+[[repo."github.com/owner/strut".command]]
+match = ["sh", "-c"]
+unless = ["prepare*"]
+when_env = { BENCH_MODE = "measure" }
+memory = 6
+quiet = true
+pin_cpu = "auto"
+"#,
+    )
+    .unwrap();
+    let matched = |cwd: &Path, mode: &str, args: &[&str]| {
+        success(
+            instance
+                .command()
+                .current_dir(cwd)
+                .env("BENCH_MODE", mode)
+                .args(["match", "--"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let command = &["/bin/sh", "-c", "touch ran"];
+    let scoped = matched(&checkout, "measure", command);
+    for line in [
+        "Matched repo \"github.com/owner/strut\" rule #1",
+        "  match = [\"sh\", \"-c\"]",
+        "  unless = [\"prepare*\"]",
+        "  when_env = {\"BENCH_MODE\": \"measure\"}",
+        "  memory = 6 GiB",
+        "  quiet = true",
+        "  pin_cpu = auto",
+    ] {
+        assert!(scoped.lines().any(|actual| actual == line), "{scoped}");
+    }
+    for (cwd, mode, args) in [
+        (instance.root.as_path(), "measure", command.as_slice()),
+        (checkout.as_path(), "other", command.as_slice()),
+        (
+            checkout.as_path(),
+            "measure",
+            &["sh", "-c", "touch ran", "prepare-data"],
+        ),
+    ] {
+        let global = matched(cwd, mode, args);
+        assert!(global.starts_with("Matched global rule #1\n"), "{global}");
+        assert!(global.contains("memory = 0.05 GiB"), "{global}");
+    }
+    assert_eq!(
+        matched(&checkout, "measure", &["sh", "-c", "touch ran", "--help"]),
+        "Skipped by skip list (\"--help\"). Runs directly.\n"
+    );
+    assert_eq!(
+        matched(&checkout, "measure", &["unlisted-program"]),
+        "No matching rule. Runs directly.\n"
+    );
+    let contents = fs::read_to_string(&heavy).unwrap();
+    fs::write(&heavy, format!("skip = ['--probe']\n{contents}")).unwrap();
+    assert_eq!(
+        matched(&checkout, "measure", &["sh", "-c", "touch ran", "--probe"]),
+        "Skipped by skip list (\"--probe\"). Runs directly.\n"
+    );
+    assert!(
+        matched(&checkout, "measure", &["sh", "-c", "touch ran", "--help"])
+            .starts_with("Matched repo ")
+    );
+    assert_eq!(instance.run(&["match", "--"]).status.code(), Some(2));
+    assert!(!checkout.join("ran").exists());
+    assert!(!instance.root.join("run").exists());
+}
+
+#[test]
+fn shim_skips_help_but_explicit_submissions_queue_it() {
+    let mut instance = Instance::new();
+    fs::write(
+        instance.root.join("config/heavy.toml"),
+        "[[command]]\nmatch = ['sh', '-c']\n",
+    )
+    .unwrap();
+    success(instance.run(&["shims"]));
+    let bin = instance.root.join(".local/bin");
+    let print_arg = "printf '%s\\n' \"$1\"";
+    let args = ["-c", print_arg, "sh", "--help"];
+    let shim = Command::new(bin.join("sh"))
+        .envs(instance.environment())
+        .env("HEADROOM_RUST_BIN", HR)
+        .env("CLAUDECODE", "1")
+        .env_remove("HEADROOM_ACTIVE")
+        .env(
+            "PATH",
+            std::env::join_paths([bin.as_path(), Path::new("/bin"), Path::new("/usr/bin")])
+                .unwrap(),
+        )
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(success(shim), "--help\n");
+
+    instance.start();
+    let argv = ["/bin/sh", "-c", print_arg, "sh", "--help"];
+    let blocking = instance
+        .command()
+        .args(["run", "--"])
+        .args(argv)
+        .output()
+        .unwrap();
+    assert_eq!(success(blocking), "--help\n");
+    let detached = instance.command().arg("--").args(argv).output().unwrap();
+    let id = success(detached);
+    success(instance.wait(id.trim(), "10"));
+    assert_eq!(success(instance.run(&["log", id.trim()])), "--help\n");
+}
+
+#[test]
 fn live_status_renders_and_restores_terminal_on_sigint() {
     let mut instance = Instance::new();
     instance.start();

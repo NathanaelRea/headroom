@@ -1,6 +1,6 @@
 //! Configuration, transparent command rules, and shim management.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io;
@@ -169,7 +169,8 @@ pub enum PinCpu {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeavyRule {
     pub patterns: Vec<String>,
-    pub when_env: HashMap<String, String>,
+    pub unless: Vec<String>,
+    pub when_env: BTreeMap<String, String>,
     pub pin_cpu: Option<PinCpu>,
     pub memory: Option<Value>,
     pub quiet: bool,
@@ -197,22 +198,70 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-pub fn heavy_rules(directory: &Path) -> io::Result<Vec<HeavyRule>> {
+#[derive(Debug)]
+pub struct HeavyRules {
+    skip: Vec<String>,
+    global: Vec<HeavyRule>,
+    repos: BTreeMap<String, Vec<HeavyRule>>,
+}
+
+impl Default for HeavyRules {
+    fn default() -> Self {
+        Self {
+            skip: ["--help", "-h", "--version", "--list", "--dry-run"]
+                .map(str::to_owned)
+                .into(),
+            global: Vec::new(),
+            repos: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn heavy_rules(directory: &Path) -> io::Result<HeavyRules> {
     let text = match fs::read_to_string(directory.join("heavy.toml")) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HeavyRules::default()),
         Err(err) => return Err(err),
     };
     let raw = table(&text)?;
+    let mut rules = HeavyRules::default();
+    if let Some(skip) = raw.get("skip") {
+        rules.skip = strings(skip)
+            .ok_or_else(|| invalid("skip in heavy.toml must be a list of arguments"))?;
+    }
+    rules.global = command_rules(&raw)?;
+    if let Some(repos) = raw.get("repo") {
+        let bad_repo = || invalid("repo in heavy.toml must contain tables keyed by repository");
+        for (key, value) in repos.as_table().ok_or_else(bad_repo)? {
+            rules.repos.insert(
+                key.clone(),
+                command_rules(value.as_table().ok_or_else(bad_repo)?)?,
+            );
+        }
+    }
+    Ok(rules)
+}
+
+fn command_rules(raw: &Table) -> io::Result<Vec<HeavyRule>> {
     let Some(commands) = raw.get("command") else {
         return Ok(Vec::new());
     };
     let bad_match = || invalid("each [[command]] in heavy.toml needs match = [\"program\", ...]");
-    commands.as_array().ok_or_else(bad_match)?.iter().map(|entry| {
+    let commands = commands.as_array().ok_or_else(bad_match)?;
+    let mut rules = Vec::with_capacity(commands.len());
+    for entry in commands {
         let rule = entry.as_table().ok_or_else(bad_match)?;
-        let patterns = rule.get("match").and_then(strings)
-            .filter(|patterns| !patterns.is_empty()).ok_or_else(bad_match)?;
-        let mut when_env = HashMap::new();
+        let patterns = rule
+            .get("match")
+            .and_then(strings)
+            .filter(|patterns| !patterns.is_empty())
+            .ok_or_else(bad_match)?;
+        let unless = match rule.get("unless") {
+            Some(value) => strings(value)
+                .ok_or_else(|| invalid("unless in heavy.toml must be a list of globs"))?,
+            None => Vec::new(),
+        };
+        let mut when_env = BTreeMap::new();
         if let Some(env) = rule.get("when_env") {
             let bad_env = || invalid("when_env in heavy.toml must map variable names to strings");
             for (key, value) in env.as_table().ok_or_else(bad_env)? {
@@ -223,13 +272,123 @@ pub fn heavy_rules(directory: &Path) -> io::Result<Vec<HeavyRule>> {
             None => None,
             Some(Value::String(mode)) if mode == "auto" => Some(PinCpu::Auto),
             Some(Value::Integer(cpu)) if *cpu >= 0 => Some(PinCpu::Fixed(*cpu as u64)),
-            _ => return Err(invalid("pin_cpu in heavy.toml must be \"auto\" or a nonnegative logical CPU number")),
+            _ => {
+                return Err(invalid(
+                    "pin_cpu in heavy.toml must be \"auto\" or a nonnegative logical CPU number",
+                ));
+            }
         };
-        Ok(HeavyRule {
-            patterns, when_env, pin_cpu, memory: rule.get("memory").cloned(),
+        rules.push(HeavyRule {
+            patterns,
+            unless,
+            when_env,
+            pin_cpu,
+            memory: rule.get("memory").cloned(),
             quiet: rule.get("quiet").is_some_and(truthy),
-        })
-    }).collect()
+        });
+    }
+    Ok(rules)
+}
+
+fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
+    for directory in cwd.ancestors() {
+        let dot_git = directory.join(".git");
+        let git_dir = match fs::metadata(&dot_git) {
+            Ok(metadata) if metadata.is_dir() => dot_git,
+            Ok(metadata) if metadata.is_file() => {
+                let marker = fs::read_to_string(dot_git).ok()?;
+                let target = marker.strip_prefix("gitdir:")?.trim();
+                if target.is_empty() {
+                    return None;
+                }
+                directory.join(target)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            _ => return None,
+        };
+        let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
+            Ok(relative) if !relative.trim().is_empty() => git_dir.join(relative.trim()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => git_dir,
+            _ => return None,
+        };
+        return common_dir.canonicalize().ok().filter(|path| path.is_dir());
+    }
+    None
+}
+
+fn git_config_value(value: &str) -> Option<String> {
+    let mut chars = value.trim_start().chars();
+    let mut result = String::new();
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            '#' | ';' if !quoted => break,
+            '\\' => result.push(match chars.next()? {
+                'n' => '\n',
+                't' => '\t',
+                'b' => '\x08',
+                escaped @ ('"' | '\\') => escaped,
+                _ => return None,
+            }),
+            _ => result.push(ch),
+        }
+    }
+    (!quoted).then_some(result)
+}
+
+fn origin_url(git_config: &str) -> Option<String> {
+    let mut origin = false;
+    for line in git_config.lines().map(str::trim) {
+        if let Some((section, _)) = line.strip_prefix('[').and_then(|line| line.split_once(']')) {
+            let (kind, name) = section
+                .trim()
+                .split_once(char::is_whitespace)
+                .unwrap_or((section, ""));
+            origin = (kind.eq_ignore_ascii_case("remote") && name.trim() == "\"origin\"")
+                || section.eq_ignore_ascii_case("remote.origin");
+        } else if origin
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim_end().eq_ignore_ascii_case("url")
+        {
+            return git_config_value(value);
+        }
+    }
+    None
+}
+
+fn normalize_origin(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let (address, separator) = if let Some((_, address)) = url.split_once("://") {
+        (address, Some(address.find('/').unwrap_or(address.len())))
+    } else {
+        // SCP-style URLs have a colon before the first slash, outside an IPv6 host.
+        let prefix = url.split('/').next().unwrap_or_default();
+        let host_end = match (prefix.find('['), prefix.find(']')) {
+            (Some(open), Some(close)) if open < close && !prefix[..open].contains(':') => close + 1,
+            _ => 0,
+        };
+        (
+            url,
+            prefix[host_end..].find(':').map(|colon| host_end + colon),
+        )
+    };
+    let mut normalized = match separator {
+        Some(index) => {
+            let (authority, path) = address.split_at(index);
+            let host = authority.rsplit('@').next().unwrap_or_default();
+            if path.is_empty() {
+                host.to_owned()
+            } else {
+                format!("{host}/{}", path[1..].trim_start_matches('/'))
+            }
+        }
+        None => address.to_owned(),
+    };
+    if normalized.ends_with(".git") {
+        normalized.truncate(normalized.len() - ".git".len());
+    }
+    normalized
 }
 
 struct CharacterClass {
@@ -329,28 +488,69 @@ pub fn fnmatchcase(word: &str, pattern: &str) -> bool {
     matches[word.len()]
 }
 
+#[derive(Debug, PartialEq)]
+pub enum ShimMatch<'a> {
+    Skip(&'a str),
+    Rule {
+        repo: Option<&'a str>,
+        index: usize,
+        rule: &'a HeavyRule,
+    },
+    Direct,
+}
+
 pub fn classify<'a>(
-    argv: &[String],
-    rules: &'a [HeavyRule],
+    argv: &[&str],
+    rules: &'a HeavyRules,
     env: &HashMap<String, String>,
-) -> Option<&'a HeavyRule> {
-    let (program, args) = argv.split_first()?;
-    let basename = program.rsplit('/').next()?;
-    rules.iter().find(|rule| {
-        let Some((first, rest)) = rule.patterns.split_first() else {
-            return false;
-        };
-        fnmatchcase(basename, first)
-            && rule
-                .when_env
-                .iter()
-                .all(|(key, value)| env.get(key) == Some(value))
-            && {
-                let mut words = args.iter();
-                rest.iter()
-                    .all(|pattern| words.any(|word| fnmatchcase(word, pattern)))
-            }
-    })
+    cwd: Option<&Path>,
+) -> ShimMatch<'a> {
+    let Some((program, args)) = argv.split_first() else {
+        return ShimMatch::Direct;
+    };
+    if let Some(skip) = rules.skip.iter().find(|skip| args.contains(&skip.as_str())) {
+        return ShimMatch::Skip(skip);
+    }
+
+    let basename = program.rsplit('/').next().unwrap_or_default();
+    let first_match = |commands: &'a [HeavyRule], repo| {
+        commands.iter().enumerate().find_map(|(index, rule)| {
+            let (first, rest) = rule.patterns.split_first()?;
+            (fnmatchcase(basename, first)
+                && rule
+                    .when_env
+                    .iter()
+                    .all(|(key, value)| env.get(key) == Some(value))
+                && !rule
+                    .unless
+                    .iter()
+                    .any(|pattern| args.iter().any(|word| fnmatchcase(word, pattern)))
+                && {
+                    let mut words = args.iter();
+                    rest.iter()
+                        .all(|pattern| words.any(|word| fnmatchcase(word, pattern)))
+                })
+            .then_some(ShimMatch::Rule { repo, index, rule })
+        })
+    };
+    let scoped_match = |key: &str| {
+        let (key, commands) = rules.repos.get_key_value(key)?;
+        first_match(commands, Some(key.as_str()))
+    };
+    if !rules.repos.is_empty()
+        && let Some(common_dir) = cwd.and_then(git_common_dir)
+    {
+        if let Some(found) = common_dir.to_str().and_then(scoped_match) {
+            return found;
+        }
+        if let Ok(config) = fs::read_to_string(common_dir.join("config"))
+            && let Some(url) = origin_url(&config)
+            && let Some(found) = scoped_match(&normalize_origin(&url))
+        {
+            return found;
+        }
+    }
+    first_match(&rules.global, None).unwrap_or(ShimMatch::Direct)
 }
 
 pub fn forwarded(
@@ -418,9 +618,11 @@ pub fn real_program(name: &str, path: &OsStr, shim: &Path) -> io::Result<PathBuf
     ))
 }
 
-pub fn sync_shims(rules: &[HeavyRule], shim_dir: &Path, shim_path: &Path) -> io::Result<i32> {
+pub fn sync_shims(rules: &HeavyRules, shim_dir: &Path, shim_path: &Path) -> io::Result<i32> {
     let wanted: BTreeSet<_> = rules
+        .global
         .iter()
+        .chain(rules.repos.values().flatten())
         .filter_map(|rule| rule.patterns.first())
         .filter(|name| !name.contains(['*', '?', '[']))
         .map(String::as_str)
@@ -525,11 +727,12 @@ mod tests {
     #[test]
     fn heavy_rules_validate() {
         let tmp = Temp::new();
-        assert!(heavy_rules(&tmp.0).unwrap().is_empty());
+        assert!(heavy_rules(&tmp.0).unwrap().global.is_empty());
         let file = tmp.0.join("heavy.toml");
         for (rule, expected) in [
             ("match = 'uv'", "each [[command]]"),
             ("match = []", "each [[command]]"),
+            ("match = ['uv']\nunless = 'build'", "unless"),
             ("match = ['uv']\nwhen_env = { FOO = 1 }", "when_env"),
             ("match = ['uv']\npin_cpu = true", "pin_cpu"),
             ("match = ['uv']\npin_cpu = -1", "pin_cpu"),
@@ -548,9 +751,16 @@ mod tests {
         )
         .unwrap();
         let rules = heavy_rules(&tmp.0).unwrap();
-        assert_eq!(rules[0].pin_cpu, Some(PinCpu::Auto));
-        assert_eq!(rules[0].memory_gib().unwrap(), Some(6.0));
-        assert!(rules[0].quiet);
+        assert_eq!(rules.global[0].pin_cpu, Some(PinCpu::Auto));
+        assert_eq!(rules.global[0].memory_gib().unwrap(), Some(6.0));
+        assert!(rules.global[0].quiet);
+        fs::write(&file, "skip = [false]").unwrap();
+        assert!(
+            heavy_rules(&tmp.0)
+                .unwrap_err()
+                .to_string()
+                .starts_with("skip")
+        );
     }
 
     #[test]
@@ -574,21 +784,194 @@ when_env = { MODE = "measure" }
         let rules = heavy_rules(&tmp.0).unwrap();
         let env = HashMap::new();
         for (command, expected) in [
-            ("/usr/bin/uv run --frozen mojo build x", rules.first()),
-            ("uv run scripts/run_tests.py -k x", rules.get(1)),
+            ("/usr/bin/uv run --frozen mojo build x", Some(0)),
+            ("uv run scripts/run_tests.py -k x", Some(1)),
             ("uv run build mojo", None),
             ("uv sync", None),
             ("xuv run mojo build", None),
             ("bench", None),
         ] {
-            let argv = command
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            assert_eq!(classify(&argv, &rules, &env), expected);
+            let argv = command.split_whitespace().collect::<Vec<_>>();
+            let expected = expected.map_or(ShimMatch::Direct, |index| ShimMatch::Rule {
+                repo: None,
+                index,
+                rule: &rules.global[index],
+            });
+            assert_eq!(classify(&argv, &rules, &env, None), expected);
         }
         let env = HashMap::from([("MODE".into(), "measure".into())]);
-        assert_eq!(classify(&["bench".into()], &rules, &env), rules.get(2));
+        assert!(matches!(
+            classify(&["bench"], &rules, &env, None),
+            ShimMatch::Rule {
+                repo: None,
+                index: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn skip_arguments_are_exact_and_the_override_replaces_defaults() {
+        let tmp = Temp::new();
+        let file = tmp.0.join("heavy.toml");
+        let commands = "[[command]]\nmatch = ['*']\n";
+        fs::write(&file, commands).unwrap();
+        let env = HashMap::new();
+        let rules = heavy_rules(&tmp.0).unwrap();
+        for arg in ["--help", "-h", "--version", "--list", "--dry-run"] {
+            assert_eq!(
+                classify(&["bench", "run", arg], &rules, &env, None),
+                ShimMatch::Skip(arg)
+            );
+        }
+        for argv in [
+            ["--help", "run"],
+            ["bench", "--help=true"],
+            ["bench", "-hx"],
+        ] {
+            assert!(matches!(
+                classify(&argv, &rules, &env, None),
+                ShimMatch::Rule { .. }
+            ));
+        }
+        fs::write(&file, format!("skip = ['--probe']\n{commands}")).unwrap();
+        let rules = heavy_rules(&tmp.0).unwrap();
+        assert_eq!(
+            classify(&["bench", "--probe"], &rules, &env, None),
+            ShimMatch::Skip("--probe")
+        );
+        assert!(matches!(
+            classify(&["bench", "--help"], &rules, &env, None),
+            ShimMatch::Rule { .. }
+        ));
+        fs::write(&file, format!("skip = []\n{commands}")).unwrap();
+        let rules = heavy_rules(&tmp.0).unwrap();
+        assert!(matches!(
+            classify(&["bench", "--help"], &rules, &env, None),
+            ShimMatch::Rule { .. }
+        ));
+    }
+
+    #[test]
+    fn unless_uses_globs_and_continues_to_the_next_rule() {
+        let tmp = Temp::new();
+        fs::write(
+            tmp.0.join("heavy.toml"),
+            r#"
+[[command]]
+match = ["uv", "run", "*ci_benchmark.py"]
+unless = ["prepare", "--sample=*"]
+quiet = true
+[[command]]
+match = ["uv", "run", "*ci_benchmark.py"]
+memory = 3
+"#,
+        )
+        .unwrap();
+        let rules = heavy_rules(&tmp.0).unwrap();
+        let env = HashMap::new();
+        for (command, expected) in [
+            ("uv run scripts/ci_benchmark.py compare", 0),
+            ("uv run scripts/ci_benchmark.py prepare", 1),
+            ("uv run --sample=quick scripts/ci_benchmark.py", 1),
+        ] {
+            let argv = command.split_whitespace().collect::<Vec<_>>();
+            assert_eq!(
+                classify(&argv, &rules, &env, None),
+                ShimMatch::Rule {
+                    repo: None,
+                    index: expected,
+                    rule: &rules.global[expected],
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_origin_urls() {
+        for url in [
+            "git@github.com:owner/strut.git",
+            "https://github.com/owner/strut",
+            "ssh://git@github.com/owner/strut.git/",
+            "git://github.com/owner/strut.git",
+        ] {
+            assert_eq!(normalize_origin(url), "github.com/owner/strut", "{url}");
+        }
+        assert_eq!(
+            normalize_origin("ssh://git@example.com:2222/org/name@2.git"),
+            "example.com:2222/org/name@2"
+        );
+        assert_eq!(normalize_origin("git@[::1]:org/name.git"), "[::1]/org/name");
+        assert_eq!(normalize_origin("file:///repos/strut.git"), "/repos/strut");
+    }
+
+    #[test]
+    fn worktree_uses_common_dir_and_scoped_rules_take_precedence() {
+        let tmp = Temp::new();
+        let checkout = tmp.0.join("main");
+        let common = checkout.join(".git");
+        let git_dir = common.join("worktrees/linked");
+        let worktree = tmp.0.join("linked");
+        let cwd = worktree.join("nested");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(
+            worktree.join(".git"),
+            "gitdir: ../main/.git/worktrees/linked\n",
+        )
+        .unwrap();
+        fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            common.join("config"),
+            r#"
+[remote "upstream"]
+    url = https://github.com/other/strut.git
+[Remote "origin"] # primary
+    URL = "git@github.com:owner/strut.git" ; fetch URL
+"#,
+        )
+        .unwrap();
+        let common = common.canonicalize().unwrap();
+        assert_eq!(git_common_dir(&cwd).as_ref(), Some(&common));
+        assert_eq!(git_common_dir(&checkout).as_ref(), Some(&common));
+        fs::write(
+            tmp.0.join("heavy.toml"),
+            format!(
+                r#"
+[[command]]
+match = ["uv", "run"]
+[[repo."github.com/owner/strut".command]]
+match = ["uv", "run", "*bench.py"]
+[[repo.{common:?}.command]]
+match = ["uv", "run", "*bench.py"]
+unless = ["remote-only"]
+"#
+            ),
+        )
+        .unwrap();
+        let rules = heavy_rules(&tmp.0).unwrap();
+        let env = HashMap::new();
+        for (cwd, command, expected_repo) in [
+            (checkout.as_path(), "uv run bench.py", common.to_str()),
+            (cwd.as_path(), "uv run bench.py", common.to_str()),
+            (
+                cwd.as_path(),
+                "uv run bench.py remote-only",
+                Some("github.com/owner/strut"),
+            ),
+            (cwd.as_path(), "uv run other.py", None),
+            (tmp.0.as_path(), "uv run bench.py", None),
+        ] {
+            let argv = command.split_whitespace().collect::<Vec<_>>();
+            assert!(
+                matches!(
+                    classify(&argv, &rules, &env, Some(cwd)),
+                    ShimMatch::Rule { repo, index: 0, .. } if repo == expected_repo
+                ),
+                "{command} in {}",
+                cwd.display()
+            );
+        }
     }
 
     #[test]
@@ -608,6 +991,8 @@ match = ["uv", "run"]
 match = ["mojo", "build"]
 [[command]]
 match = ["*.sh"]
+[[repo."github.com/owner/strut".command]]
+match = ["benchmark"]
 "#,
         )
         .unwrap();
@@ -618,7 +1003,12 @@ match = ["*.sh"]
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect::<BTreeSet<_>>();
-        assert_eq!(entries, ["mojo".into(), "uv".into()].into_iter().collect());
+        assert_eq!(
+            entries,
+            ["benchmark".into(), "mojo".into(), "uv".into()]
+                .into_iter()
+                .collect()
+        );
         assert_eq!(fs::read_link(bin.join("uv")).unwrap(), shim);
         assert_eq!(
             fs::read_to_string(bin.join("mojo")).unwrap(),

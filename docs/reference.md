@@ -16,7 +16,25 @@ match = ["uv", "run", "*run_tests.py"]
 memory = 6
 ```
 
+`unless` is an optional list of shell-style globs. If any glob matches any argument after the program name, Headroom tries the next rule.
+
+Shims run commands directly if any argument is exactly `--help`, `-h`, `--version`, `--list`, or `--dry-run`. Set `skip = [...]` at the top of `heavy.toml` to replace the list. Use `skip = []` to disable it. Explicit submissions always use their submission options.
+
+Put repo-specific rules under `[repo."<key>"]`. Use the normalized Git origin URL or the absolute Git common directory as the key. Both `git@github.com:owner/strut.git` and `https://github.com/owner/strut` use `github.com/owner/strut`. Linked worktrees share the same origin and common directory.
+
+```toml
+[repo."github.com/owner/strut"]
+[[repo."github.com/owner/strut".command]]
+match = ["uv", "run", "*ci_benchmark.py"]
+unless = ["prepare"]
+quiet = true
+```
+
+Headroom tries common-directory rules first, then origin rules, then global rules. The first match in each list wins. Outside a recognized repo, only global rules apply.
+
 `hr shims` links `shims/headroom-shim` into `~/.local/bin` for each program named first in a rule, such as `uv`. Run it again after adding a new program name. The POSIX shell shim calls `hr` when `CLAUDECODE`, `CODEX_THREAD_ID`, or `T3CODE_THREAD_ID` is set and the command is outside an active Headroom job. The shim runs the real program directly in your own shells and inside jobs. Agent commands that match no rule also run directly.
+
+Run `hr match -- uv run scripts/ci_benchmark.py` to see how an agent's shim would classify the command in your current directory and environment. It shows the rule source, position (starting at 1), and settings, or the reason the command would run directly.
 
 A matching command waits for admission, streams the job’s stdout and stderr, and exits with the job’s code. It gets the caller’s whole environment, so `OMP_NUM_THREADS=1 uv run …` works as it does when run directly. Headroom keeps the environment in a private runtime file until the job starts. If the caller is interrupted, the job is canceled. If the caller disappears, including through SIGKILL, the scheduler cancels the job and records exit 125. Commands that scripts run go through the shim too, so a heavy step inside an agent-written script queues on its own.
 

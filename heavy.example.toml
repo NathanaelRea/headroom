@@ -1,10 +1,15 @@
 # Commands that agents' shells queue transparently. Copy to ~/.config/headroom/heavy.toml
 # (seeded by ./install.sh if missing) and run `hr shims` after adding a new program name.
 #
+# Shims run commands directly if any argument is exactly one of the strings below.
+# Set skip at the top of the file to replace the defaults. An empty list disables it.
+# skip = ["--help", "-h", "--version", "--list", "--dry-run"]
+#
 # match: shell-style globs that must appear in order in the command's argv. Other words
 # may come between them. The first entry is the program, compared by basename, and gets a
 # shim in ~/.local/bin. Avoid shells and interpreters there: every call to them would pass
 # through the shim.
+# unless: skip this rule if any glob matches any argument after the program name.
 # memory: admission estimate in GiB (default_job_gib otherwise).
 # quiet: run alone on an idle machine, for benchmarks. A disturbed sample exits 75.
 # when_env: exact caller environment values required for a match. The first matching
@@ -35,3 +40,13 @@
 # [[command]]
 # match = ["benchmark"]
 # quiet = true
+
+# Repo rules come before global rules. Use the normalized origin URL or the absolute
+# Git common directory (for example, /home/user/repos/strut/.git) as the key.
+# [repo."github.com/owner/strut"]
+# [[repo."github.com/owner/strut".command]]
+# match = ["uv", "run", "*ci_benchmark.py"]
+# unless = ["prepare"]
+# quiet = true
+
+# Use hr match -- COMMAND to see which rule would apply in the current directory.

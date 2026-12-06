@@ -7,6 +7,7 @@ headroom history [--quiet] [--details | --json]  Show recorded commands and wait
 headroom foreground -- COMMAND [ARGS...] | hold | resume
 headroom timeline [--json]         Review shared scheduler samples and extra-slot opportunities.
 headroom shims                     Link shims for the programs named in heavy.toml.
+headroom match -- COMMAND [ARGS...]  Show the shim's matching rule or why the command runs directly.
 hr user [DURATION | off]           Reserve CPU and RAM until outside load rises or time runs out (default 30m).
 hr user --pid PID | -- COMMAND     Share the machine until the selected process exits.
 hr is short for headroom. Submissions print a job ID. Nested submissions run inline.
@@ -54,6 +55,9 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
         return Ok(0);
     }
     let paths = Paths::load()?;
+    if let ["match", options @ ..] = args.as_slice() {
+        return explain_match(&paths, options);
+    }
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -428,6 +432,61 @@ fn nested(paths: &Paths) -> bool {
         })
 }
 
+fn explain_match(paths: &Paths, options: &[&str]) -> Fallible<i32> {
+    const USAGE: &str = "usage: headroom match -- COMMAND [ARGS...]";
+    let argv = match options {
+        ["-h" | "--help"] => {
+            println!("{USAGE}");
+            return Ok(0);
+        }
+        ["--", argv @ ..] if !argv.is_empty() => argv,
+        _ => {
+            return Ok(argument_error(
+                "headroom match",
+                USAGE,
+                "expected -- COMMAND",
+            ));
+        }
+    };
+    let rules = config::heavy_rules(&paths.config)?;
+    match config::classify(
+        argv,
+        &rules,
+        &caller_env(),
+        env::current_dir().ok().as_deref(),
+    ) {
+        config::ShimMatch::Skip(arg) => println!("Skipped by skip list ({arg:?}). Runs directly."),
+        config::ShimMatch::Direct => println!("No matching rule. Runs directly."),
+        config::ShimMatch::Rule { repo, index, rule } => {
+            let memory = rule_memory(paths, rule)?;
+            let pin = match rule.pin_cpu {
+                None => "none".into(),
+                Some(config::PinCpu::Auto) => "auto".into(),
+                Some(config::PinCpu::Fixed(cpu)) => u32::try_from(cpu)?.to_string(),
+            };
+            let source = repo.map_or_else(|| "global".into(), |key| format!("repo {key:?}"));
+            println!("Matched {source} rule #{}", index + 1);
+            println!("  match = {:?}", rule.patterns);
+            if !rule.unless.is_empty() {
+                println!("  unless = {:?}", rule.unless);
+            }
+            if !rule.when_env.is_empty() {
+                println!("  when_env = {:?}", rule.when_env);
+            }
+            println!("  memory = {memory} GiB");
+            println!("  quiet = {}", rule.quiet);
+            println!("  pin_cpu = {pin}");
+        }
+    }
+    Ok(0)
+}
+
+fn rule_memory(paths: &Paths, rule: &config::HeavyRule) -> Fallible<f64> {
+    Ok(rule
+        .memory_gib()?
+        .unwrap_or(load_config(&paths.config)?.default_job_gib))
+}
+
 fn shim(paths: &Paths, name: &str, args: &[&str]) -> Fallible<i32> {
     let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
     let shim = shim_path();
@@ -439,19 +498,22 @@ fn shim(paths: &Paths, name: &str, args: &[&str]) -> Fallible<i32> {
         executable.path()
     };
     let real = config::real_program(name, &path, shim)?;
-    let mut argv = vec![name.to_owned()];
-    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    let mut argv: Vec<_> = std::iter::once(name).chain(args.iter().copied()).collect();
     let environment = caller_env();
     let rules = config::heavy_rules(&paths.config)?;
-    let Some(rule) = config::classify(&argv, &rules, &environment).filter(|_| !nested(paths))
-    else {
+    let config::ShimMatch::Rule { rule, .. } = config::classify(
+        &argv,
+        &rules,
+        &environment,
+        env::current_dir().ok().as_deref(),
+    ) else {
         return Err(Command::new(real).args(args).exec().into());
     };
-    let real = real.to_str().ok_or("invalid real program path")?;
-    let argv: Vec<_> = std::iter::once(real).chain(args.iter().copied()).collect();
-    let memory = rule
-        .memory_gib()?
-        .unwrap_or(load_config(&paths.config)?.default_job_gib);
+    if nested(paths) {
+        return Err(Command::new(real).args(args).exec().into());
+    }
+    argv[0] = real.to_str().ok_or("invalid real program path")?;
+    let memory = rule_memory(paths, rule)?;
     let pin_cpu = match rule.pin_cpu {
         None => None,
         Some(config::PinCpu::Auto) => Some(u32::MAX),
