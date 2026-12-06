@@ -231,6 +231,18 @@ fn running_job_survives_daemon_restart() {
         release.display()
     ));
     instance.running(&id);
+    let db = rusqlite::Connection::open(instance.root.join("state/scheduler.sqlite3")).unwrap();
+    db.busy_timeout(Duration::from_secs(1)).unwrap();
+    let checkpoint = || {
+        db.query_row(
+            "SELECT json_extract(profile,'$.points[0].t'), json_array_length(profile,'$.points')
+             FROM job_profiles WHERE job_id=? AND finished IS NULL",
+            [&id],
+            |row| Ok((row.get::<_, f64>(0)?, row.get::<_, u32>(1)?)),
+        )
+    };
+    eventually(|| checkpoint().is_ok_and(|(_, count)| count >= 1));
+    let (first_elapsed, _) = checkpoint().unwrap();
     let mut daemon = instance.daemon.take().unwrap();
     // SAFETY: daemon is still our unreaped child and its PID is valid.
     assert_eq!(unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) }, 0);
@@ -238,14 +250,26 @@ fn running_job_survives_daemon_restart() {
     let unit = instance.unit(&id);
     let pid = success(systemctl(&["show", "-p", "MainPID", "--value", &unit]).unwrap());
     assert_ne!(pid.trim(), "0");
+    let (_, before_restart_count) = checkpoint().unwrap();
     instance.start();
     instance.running(&id);
     assert_eq!(
         success(systemctl(&["show", "-p", "MainPID", "--value", &unit]).unwrap()),
         pid
     );
+    eventually(|| checkpoint().is_ok_and(|(_, count)| count > before_restart_count));
     fs::write(release, "").unwrap();
     assert_eq!(instance.wait(&id).status.code(), Some(7));
+    let profile: serde_json::Value =
+        serde_json::from_str(&success(instance.hr(&["profile", &id, "--json"]))).unwrap();
+    assert_eq!(profile["partial"], true);
+    let resumed_first = profile["points"][0]["elapsed_seconds"].as_f64().unwrap();
+    assert!((resumed_first - first_elapsed).abs() < 1e-9);
+    assert!(profile["points"].as_array().unwrap().len() > before_restart_count as usize);
+    assert!(
+        profile["summary"]["rss_coverage_seconds"].as_f64().unwrap()
+            < profile["runtime_seconds"].as_f64().unwrap()
+    );
 }
 
 #[test]

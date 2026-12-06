@@ -147,6 +147,14 @@ Run `hr history` to see completed commands, discarded quiet attempts, and pre-la
 - JSON includes total job CPU seconds, time between queuing the attempt and launch, the last blocking reason, and host utilization before launch if the job waited.
 - `cpu_max_at_start` is the batch slice's Linux CPU quota and period in microseconds. For example, `200000 100000` allows two CPUs across the service, and `max 100000` means no quota at that level. A positive `service_throttled_periods` alongside high **UNDER50%** identifies runs worth examining. The counter covers every concurrent job in the slice. Low host utilization alone can also reflect serial work or time spent waiting for I/O.
 
+### Resource profiles
+
+Run `hr profile JOB_ID` to see the latest finished attempt’s runtime, sampled mean and peak process-tree RSS, mean CPU use in logical CPUs, and a table of RSS and CPU over elapsed time. `hr profile --rule JOB_ID` shows recent attempts for that job’s rule, including each peak’s position as a percentage of runtime. You can also pass a rule ID to `--rule`. Add `--json` for the underlying buckets or the rule summary.
+
+The daemon samples about once per second. Long attempts keep up to 300 buckets, merging adjacent intervals by preserving their highest RSS and averaging CPU over the time covered by readings. The peak timestamp comes from the original sample. The reported time at or above 90% and 75% of peak RSS is based on sampled intervals, with percentages relative to total runtime. Merged buckets count all their sampled time when their maximum reaches the threshold, so the reported duration is an upper bound for the sampled intervals. The final interval can have CPU data only.
+
+Profiles are marked partial when the daemon misses readings, for example during a restart, or when a job finishes before its first RSS sample. The database retains the newest 20 finished attempts per rule and 200 without a rule. Older history entries and jobs canceled before launch may have no profile.
+
 ### Understanding scheduler decisions
 
 Run `hr timeline` for wall-clock seconds with host CPU below 50%, all job slots occupied, and queued work. The summary shows how long an extra job was eligible, time blocked by each reason, and time with unknown eligibility. The scheduler samples about every two seconds while the queue or batch is active, including waits with zero commands executing. Overlapping jobs share one interval. A passing check estimates an opportunity to dispatch another job at the start of that interval. It cannot predict throughput or subsequent memory demand.
