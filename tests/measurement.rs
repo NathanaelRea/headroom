@@ -155,15 +155,24 @@ assert child.poll() is None
     eventually(|| ready.exists());
     thread::sleep(Duration::from_millis(3200));
     instance.hr(&["hold"]);
+    eventually(|| {
+        instance
+            .json(&["history", "--quiet", "--json"])
+            .iter()
+            .any(|row| row["outcome"] == "disturbed_retry")
+    });
     fs::write(release, "").unwrap();
+    instance.hr(&["resume"]);
     let output = caller.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(75));
+    assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         output.stderr,
-        b"Headroom: foreground activity during timing; sample disturbed.\n"
+        b"headroom: timing disturbed by a manual hold; rerunning when the machine is quiet (attempt 2 of 5)\n"
     );
     let quiet = instance.json(&["history", "--quiet", "--json"]);
-    assert_eq!(quiet.len(), 1);
+    assert_eq!(quiet.len(), 2);
+    assert_eq!(quiet[0]["outcome"], "disturbed_retry");
+    assert_eq!(quiet[1]["exit_code"], 0);
     let diagnostics = &quiet[0]["quiet_diagnostics"];
     assert_eq!(
         diagnostics["disturbance_reasons"],
@@ -177,5 +186,7 @@ assert child.poll() is None
     );
     assert!(instance.hr(&["history"]).contains("PEAK GiB"));
     let details = instance.hr(&["history", "--details", "--quiet"]);
-    assert!(details.contains("Exit 75") && details.contains("Quiet:") && details.contains("OPEN%"));
+    assert!(
+        details.contains("Discarded") && details.contains("Quiet:") && details.contains("OPEN%")
+    );
 }

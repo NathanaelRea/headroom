@@ -248,6 +248,7 @@ pub struct Process {
     pub ticks: u64,
     pub rss: u64,
     pub name: String,
+    pub exec_stack: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -278,20 +279,7 @@ pub fn process(proc_root: &Path, pid: u32) -> io::Result<Option<Process>> {
         if fs::metadata(&path)?.uid() != unsafe { libc::getuid() } {
             return Ok(None);
         }
-        let data = fs::read(path.join("stat"))?;
-        let data = String::from_utf8_lossy(&data);
-        let (name, fields) = parse_stat(&data)?;
-        if matches!(fields.first(), Some(&("Z" | "X"))) {
-            return Ok(None);
-        }
-        let field = |index: usize| fields.get(index).copied();
-        Ok(Some(Process {
-            pid,
-            start: number(field(19), "starttime")?,
-            ticks: number::<u64>(field(11), "utime")? + number::<u64>(field(12), "stime")?,
-            rss: rss_bytes(field(21))?,
-            name: name.into(),
-        }))
+        process_stat(pid, &fs::read(path.join("stat"))?)
     };
     match read() {
         Err(error)
@@ -304,6 +292,23 @@ pub fn process(proc_root: &Path, pid: u32) -> io::Result<Option<Process>> {
         }
         result => result,
     }
+}
+
+pub fn process_stat(pid: u32, data: &[u8]) -> io::Result<Option<Process>> {
+    let data = String::from_utf8_lossy(data);
+    let (name, fields) = parse_stat(&data)?;
+    if matches!(fields.first(), Some(&("Z" | "X"))) {
+        return Ok(None);
+    }
+    let field = |index: usize| fields.get(index).copied();
+    Ok(Some(Process {
+        pid,
+        start: number(field(19), "starttime")?,
+        ticks: number::<u64>(field(11), "utime")? + number::<u64>(field(12), "stime")?,
+        rss: rss_bytes(field(21))?,
+        name: name.into(),
+        exec_stack: field(25).and_then(|field| field.parse().ok()).unwrap_or(0),
+    }))
 }
 
 fn rss_bytes(field: Option<&str>) -> io::Result<u64> {

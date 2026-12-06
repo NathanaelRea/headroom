@@ -1,12 +1,14 @@
-const HELP: &str = r#"headroom run [--quiet] [--memory GiB] [--env NAME] -- COMMAND [ARGS...]
+const HELP: &str = r#"headroom run [--quiet] [--memory GiB] [--exclusive NAME] [--env NAME] -- COMMAND [ARGS...]
                                    Queue, stream output, and exit with the job's code.
-headroom [--quiet] [--memory GiB] [--env NAME] -- COMMAND [ARGS...]
+headroom [--quiet] [--memory GiB] [--exclusive NAME] [--env NAME] -- COMMAND [ARGS...]
                                    Queue and print the job ID.
 headroom status [--live] [--all | ID] | log ID | wait [--timeout SECONDS] ID | cancel ID
 headroom history [--quiet] [--details | --json]  Show recorded commands and wait reasons.
 headroom foreground -- COMMAND [ARGS...] | hold | resume
 headroom timeline [--json]         Review shared scheduler samples and extra-slot opportunities.
 headroom shims                     Link shims for the programs named in heavy.toml.
+headroom match -- COMMAND [ARGS...]  Show the shim's matching rule or why the command runs directly.
+headroom suggest [--json]          Suggest rules for heavy agent commands seen outside the queue.
 hr user [DURATION | off]           Reserve CPU and RAM until outside load rises or time runs out (default 30m).
 hr user --pid PID | -- COMMAND     Share the machine until the selected process exits.
 hr is short for headroom. Submissions print a job ID. Nested submissions run inline.
@@ -15,12 +17,13 @@ wait exits with the job's code, or 124 if --timeout elapses first (the job keeps
 use crate::{
     config, control, daemon,
     db::{self, Fallible},
-    exec,
+    exec, history_model,
     paths::{Executable, Paths},
     proto::{self, Payload, Request, Response, Submission},
     status::{self, HistoryFormat},
-    timeline, user_work,
+    suggest, timeline, user_work,
 };
+use rusqlite::OptionalExtension;
 use std::{
     env, fs, io,
     os::{
@@ -54,6 +57,24 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
         return Ok(0);
     }
     let paths = Paths::load()?;
+    if let ["match", options @ ..] = args.as_slice() {
+        return explain_match(&paths, options);
+    }
+    if let ["suggest", options @ ..] = args.as_slice() {
+        const USAGE: &str = "usage: headroom suggest [--json]";
+        match options {
+            [] | ["--json"] => suggest::show(&paths, !options.is_empty())?,
+            ["-h" | "--help"] => println!("{USAGE}"),
+            _ => {
+                return Ok(argument_error(
+                    "headroom suggest",
+                    USAGE,
+                    "unexpected arguments",
+                ));
+            }
+        }
+        return Ok(0);
+    }
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -127,7 +148,9 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
         ["foreground", "--", program, rest @ ..] => {
             let mut command = Command::new(program);
             command.args(rest);
-            let status = control::foreground(&paths.control, command)?;
+            let status = control::foreground(&paths.control, command, || {
+                let _ = exec::poke(&paths.socket());
+            })?;
             return Ok(status
                 .code()
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
@@ -204,11 +227,18 @@ fn manage(paths: &Paths, action: &str, options: &[&str]) -> Fallible<i32> {
         }
         _ => {
             let db = db::read_only(paths)?;
-            let job = db::job(&db, numeric_id)?.ok_or_else(|| format!("unknown job {id}"))?;
-            if job.blocking {
+            let (blocking, log_path): (bool, String) = db
+                .query_row(
+                    "SELECT blocking,log_path FROM jobs WHERE id=?",
+                    [numeric_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| format!("unknown job {id}"))?;
+            if blocking {
                 println!("Output went to the caller.");
             } else {
-                io::copy(&mut fs::File::open(job.log_path)?, &mut io::stdout().lock())?;
+                io::copy(&mut fs::File::open(log_path)?, &mut io::stdout().lock())?;
             }
             Ok(0)
         }
@@ -296,8 +326,13 @@ fn wait(paths: &Paths, id: &str, timeout: Option<Duration>) -> Fallible<i32> {
                     )
                 }) =>
         {
-            if let Some(job) = db::job(&db::read_only(paths)?, numeric_id)? {
-                let state = match job.state.as_str() {
+            let state: Option<String> = db::read_only(paths)?
+                .query_row("SELECT state FROM jobs WHERE id=?", [numeric_id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if let Some(state) = state {
+                let state = match state.as_str() {
                     "waiting" | "launching" => "queued",
                     state => state,
                 };
@@ -314,12 +349,21 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
     let argv = &args[separator + 1..];
     let command = argv.first().ok_or(HELP)?;
     let program = if blocking { "headroom run" } else { "headroom" };
-    let usage = format!("usage: {program} [-h] [--quiet] [--memory MEMORY] [--env ENV]");
-    const FLAGS: &[&str] = &["--help", "--quiet", "--memory", "--env", "--pin-cpu"];
+    let usage =
+        format!("usage: {program} [-h] [--quiet] [--memory MEMORY] [--exclusive NAME] [--env ENV]");
+    const FLAGS: &[&str] = &[
+        "--help",
+        "--quiet",
+        "--memory",
+        "--exclusive",
+        "--env",
+        "--pin-cpu",
+    ];
     let mut options = args[..separator].iter().copied().peekable();
     let mut quiet = false;
     let mut memory = None;
     let mut pin_cpu = None;
+    let mut exclusive = Vec::new();
     let mut unknown = Vec::new();
     let mut names: Vec<String> = config::BASE_ENV.iter().map(|name| (*name).into()).collect();
     while let Some(option) = options.next() {
@@ -329,7 +373,7 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
         match long_option(name, FLAGS) {
             Some("-h" | "--help") if attached.is_none() => {
                 println!(
-                    "{usage}\n\noptions:\n  -h, --help       show this help message and exit\n  --quiet\n  --memory MEMORY\n  --env ENV"
+                    "{usage}\n\noptions:\n  -h, --help       show this help message and exit\n  --quiet\n  --memory MEMORY\n  --exclusive NAME (repeatable)\n  --env ENV"
                 );
                 return Ok(0);
             }
@@ -374,6 +418,12 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
                         }
                     },
                     "--env" => names.push(value.into()),
+                    "--exclusive" => {
+                        if let Err(error) = config::validate_exclusive_name(value) {
+                            return Ok(argument_error(program, &usage, &error.to_string()));
+                        }
+                        exclusive.push(value.into());
+                    }
                     "--pin-cpu" => {
                         pin_cpu = Some(if value == "auto" {
                             u32::MAX
@@ -406,6 +456,7 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
         quiet,
         pin_cpu,
         blocking,
+        &exclusive,
     )?;
     job.payload.env = config::forwarded(&caller_env(), &names)
         .into_iter()
@@ -428,6 +479,69 @@ fn nested(paths: &Paths) -> bool {
         })
 }
 
+fn explain_match(paths: &Paths, options: &[&str]) -> Fallible<i32> {
+    const USAGE: &str = "usage: headroom match -- COMMAND [ARGS...]";
+    let argv = match options {
+        ["-h" | "--help"] => {
+            println!("{USAGE}");
+            return Ok(0);
+        }
+        ["--", argv @ ..] if !argv.is_empty() => argv,
+        _ => {
+            return Ok(argument_error(
+                "headroom match",
+                USAGE,
+                "expected -- COMMAND",
+            ));
+        }
+    };
+    let rules = config::heavy_rules(&paths.config)?;
+    let cwd = env::current_dir().ok();
+    match config::classify(argv, &rules, &caller_env(), cwd.as_deref()) {
+        config::ShimMatch::Skip(arg) => println!("Skipped by skip list ({arg:?}). Runs directly."),
+        config::ShimMatch::Direct => println!("No matching rule. Runs directly."),
+        config::ShimMatch::Rule { repo, index, rule } => {
+            let memory =
+                history_model::preview(paths, &rule.identity(repo), rule_memory(paths, rule)?)?;
+            let pin = match rule.pin_cpu {
+                None => "none".into(),
+                Some(config::PinCpu::Auto) => "auto".into(),
+                Some(config::PinCpu::Fixed(cpu)) => u32::try_from(cpu)?.to_string(),
+            };
+            let source = repo.map_or_else(|| "global".into(), |key| format!("repo {key:?}"));
+            println!("Matched {source} rule #{}", index + 1);
+            println!("  match = {:?}", rule.patterns);
+            if !rule.unless.is_empty() {
+                println!("  unless = {:?}", rule.unless);
+            }
+            if !rule.when_env.is_empty() {
+                println!("  when_env = {:?}", rule.when_env);
+            }
+            println!("  memory = {} GiB", memory.gib);
+            println!(
+                "  memory source = {}",
+                history_model::memory_source(memory.sample_runs)
+            );
+            println!("  quiet = {}", rule.quiet);
+            println!("  pin_cpu = {pin}");
+            if !rule.exclusive.is_empty() {
+                let cwd = cwd.ok_or("could not determine working directory")?;
+                println!(
+                    "  exclusive = {:?}",
+                    config::exclusive_resources(&rule.exclusive, &cwd)
+                );
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn rule_memory(paths: &Paths, rule: &config::HeavyRule) -> Fallible<f64> {
+    Ok(rule
+        .memory_gib()?
+        .unwrap_or(load_config(&paths.config)?.default_job_gib))
+}
+
 fn shim(paths: &Paths, name: &str, args: &[&str]) -> Fallible<i32> {
     let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
     let shim = shim_path();
@@ -439,25 +553,29 @@ fn shim(paths: &Paths, name: &str, args: &[&str]) -> Fallible<i32> {
         executable.path()
     };
     let real = config::real_program(name, &path, shim)?;
-    let mut argv = vec![name.to_owned()];
-    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    let mut argv: Vec<_> = std::iter::once(name).chain(args.iter().copied()).collect();
     let environment = caller_env();
     let rules = config::heavy_rules(&paths.config)?;
-    let Some(rule) = config::classify(&argv, &rules, &environment).filter(|_| !nested(paths))
-    else {
+    let config::ShimMatch::Rule { rule, repo, .. } = config::classify(
+        &argv,
+        &rules,
+        &environment,
+        env::current_dir().ok().as_deref(),
+    ) else {
         return Err(Command::new(real).args(args).exec().into());
     };
-    let real = real.to_str().ok_or("invalid real program path")?;
-    let argv: Vec<_> = std::iter::once(real).chain(args.iter().copied()).collect();
-    let memory = rule
-        .memory_gib()?
-        .unwrap_or(load_config(&paths.config)?.default_job_gib);
+    if nested(paths) {
+        return Err(Command::new(real).args(args).exec().into());
+    }
+    argv[0] = real.to_str().ok_or("invalid real program path")?;
+    let memory = rule_memory(paths, rule)?;
     let pin_cpu = match rule.pin_cpu {
         None => None,
         Some(config::PinCpu::Auto) => Some(u32::MAX),
         Some(config::PinCpu::Fixed(cpu)) => Some(u32::try_from(cpu)?),
     };
-    let mut job = submission(&argv, memory, rule.quiet, pin_cpu, true)?;
+    let mut job = submission(&argv, memory, rule.quiet, pin_cpu, true, &rule.exclusive)?;
+    job.rule_id = Some(rule.identity(repo));
     job.payload.env = environment.into_iter().collect();
     job.payload.raw_env = env::vars_os()
         .filter(|(key, value)| key.to_str().is_none() || value.to_str().is_none())
@@ -472,6 +590,7 @@ fn submission(
     quiet: bool,
     pin_cpu: Option<u32>,
     blocking: bool,
+    exclusive: &[String],
 ) -> Fallible<Submission> {
     let owner = env::var("CODEX_THREAD_ID")
         .ok()
@@ -482,18 +601,22 @@ fn submission(
                 .filter(|id| !id.is_empty())
         })
         .unwrap_or_else(|| "local".into());
+    let cwd = env::current_dir()?;
+    let exclusive = config::exclusive_resources(exclusive, &cwd);
     Ok(Submission {
         payload: Payload {
             argv: argv.iter().map(|arg| (*arg).into()).collect(),
             env: Default::default(),
             raw_env: Vec::new(),
         },
-        cwd: env::current_dir()?
+        cwd: cwd
             .into_os_string()
             .into_string()
             .map_err(|_| "invalid working directory")?,
         memory_gib,
+        rule_id: None,
         quiet,
+        exclusive,
         pin_cpu,
         label: format!(
             "{owner} {}{}",

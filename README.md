@@ -4,7 +4,7 @@ A job queue for coding agents that share a machine.
 
 Parallel agents running builds, tests, and benchmarks overload CPU and RAM. Then they burn tokens checking load, rerunning slow benchmarks, and guessing whether a slowdown is real. Headroom queues those commands until there's room. The agent just sees a command that takes longer, with the same output and exit code.
 
-Quiet jobs (`hr --quiet`) wait for an idle machine and hold the queue while they run, so timings are comparable.
+Quiet jobs (`hr --quiet`) wait for an idle machine and hold the queue while they run, so timings are comparable. Shorter jobs with runtime history may run first if they will finish before the quiet job could start.
 
 ## Install
 

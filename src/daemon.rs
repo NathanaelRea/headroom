@@ -3,8 +3,8 @@ use crate::{
     config, control,
     db::{self, Fallible, Job},
     exec::{self, ResultRecord},
-    host,
-    paths::{Executable, Paths},
+    host, outside_work,
+    paths::{Executable, Paths, attempt_token},
     proto::{self, Request, Response, Submission},
     systemd::{self, ManagerProxy},
     timeline::{self, SchedulerState},
@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     env,
     fs::{self, DirBuilder, OpenOptions},
-    io,
+    io::{self, Write},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -37,9 +37,12 @@ use tokio::{
 type Reply = mpsc::Sender<Response>;
 type Identity = (u32, i64);
 
+/// How long a per-rule runtime prediction is reused before rereading history.
+const RUNTIME_CACHE_SECONDS: u64 = 30;
+
 struct Caller {
     identity: Identity,
-    streams: Option<[OwnedFd; 2]>,
+    streams: Option<Arc<[OwnedFd; 2]>>,
     reply: Reply,
 }
 
@@ -135,10 +138,10 @@ async fn connection(socket: tokio::net::UnixStream, requests: mpsc::Sender<Event
         let pid = peer.pid.as_raw_nonzero().get() as u32;
         Some(Caller {
             identity: identity(pid)?.ok_or("blocking caller exited")?,
-            streams: Some(
+            streams: Some(Arc::new(
                 fds.try_into()
                     .map_err(|_| "expected stdout and stderr descriptors")?,
-            ),
+            )),
             reply: tx.clone(),
         })
     } else {
@@ -199,6 +202,44 @@ struct Backlog {
 }
 
 type ActivityStamp = (String, String, String, String);
+
+#[derive(Default)]
+struct ActivityChanges {
+    events: Vec<&'static str>,
+    generation_changed: bool,
+}
+
+impl ActivityChanges {
+    fn since(before: Option<&str>, current: &ActivityStamp) -> Self {
+        let Some(before) =
+            before.and_then(|stamp| serde_json::from_str::<ActivityStamp>(stamp).ok())
+        else {
+            return Self::default();
+        };
+        Self {
+            events: [
+                ("foreground", before.1 != current.1),
+                ("hold", before.2 != current.2),
+                ("reservation", before.3 != current.3),
+            ]
+            .into_iter()
+            .filter_map(|(kind, changed)| changed.then_some(kind))
+            .collect(),
+            generation_changed: before.0 != current.0,
+        }
+    }
+
+    fn reason(&self, outside_cpu: bool) -> Option<&'static str> {
+        Some(match self.events.first().copied() {
+            Some("foreground") => "foreground activity",
+            Some("hold") => "a manual hold",
+            Some("reservation") => "a user reservation",
+            _ if outside_cpu => "outside load",
+            _ if self.generation_changed => "workstation activity",
+            _ => return None,
+        })
+    }
+}
 
 struct Usage {
     previous: Reading,
@@ -344,14 +385,18 @@ struct Daemon<'a> {
     topology: host::CpuTopology,
     started: Instant,
     quiet_windows: HashMap<i64, QuietWindow>,
+    /// Per-rule runtime predictions, refreshed every `RUNTIME_CACHE_SECONDS`.
+    runtimes: HashMap<String, (Instant, Option<f64>)>,
     events: mpsc::Sender<Event>,
     pending_launches: BTreeSet<i64>,
     stop_after_launch: BTreeSet<i64>,
+    disturbance_stops: BTreeSet<i64>,
     snapshot: Option<(host::HostSnapshot, Reading)>,
     host_interval_pct: Option<f64>,
     pending_timeline: Option<(Reading, SchedulerState)>,
     last_timeline: Option<Instant>,
     outside: admission::OutsideUsage,
+    outside_detector: outside_work::Detector,
     handoff: user_work::Handoff,
     usage: HashMap<i64, Usage>,
 }
@@ -387,29 +432,12 @@ impl Daemon<'_> {
                 continue;
             };
             crash_at("after-unit-exit");
-            if job.finished() {
+            if job.finished() || job.state == "waiting" {
+                // Requeue commits before unlinking the previous attempt's result.
                 fs::remove_file(file)?;
                 continue;
             }
-            let (gone, disturbed) = self.finish_usage(id, &record)?;
-            let code = match (gone, disturbed, record.code()) {
-                (true, _, _) => 125,
-                (false, true, 0) => 75,
-                (_, _, code) => code,
-            };
-            let outcome = if gone {
-                "caller_gone"
-            } else {
-                &record.service_result
-            };
-            // The launch failed before _exec consumed the payload.
-            let state = if job.error_message.is_some() && self.env_file(id).exists() {
-                "interrupted"
-            } else {
-                "done"
-            };
-            db::finish(&mut self.db, id, state, outcome, code, Some(&record))?;
-            self.discard_env(id);
+            self.finish_attempt(&job, &record)?;
             fs::remove_file(file)?;
         }
         let mut finished = Vec::new();
@@ -439,14 +467,99 @@ impl Daemon<'_> {
         Ok(())
     }
 
+    fn finish_attempt(&mut self, job: &Job, record: &ResultRecord) -> Fallible<()> {
+        self.disturbance_stops.remove(&job.id);
+        let reason = self.finish_usage(job, record)?;
+        let mut code = if job.caller_gone { 125 } else { record.code() };
+        let mut outcome = if job.caller_gone {
+            "caller_gone"
+        } else {
+            &record.service_result
+        };
+        let killed_for_disturbance = job.disturbance_reason.is_some()
+            && record.exit_kind == "killed"
+            && record.code() == 128 + libc::SIGKILL
+            && record.service_result != "oom-kill";
+        let mut cap_message = None;
+        if let Some(reason) = reason
+            && !job.caller_gone
+            && !job.cancel_requested
+            && job.error_message.is_none()
+            && (code == 0 || killed_for_disturbance)
+        {
+            let limit = self.config.quiet_max_attempts;
+            if job.attempt < limit && self.retry_env_file(job.id).try_exists()? {
+                db::requeue(&mut self.db, job, &reason, record)?;
+                self.quiet_windows.remove(&job.id);
+                self.attempt_message(
+                    job,
+                    format!(
+                        "timing disturbed by {reason}; rerunning when the machine is quiet (attempt {} of {limit})",
+                        job.attempt + 1
+                    ),
+                );
+                crash_at("after-requeue");
+                return Ok(());
+            }
+            let why = if job.attempt >= limit {
+                let attempts = if job.attempt == 1 {
+                    "attempt"
+                } else {
+                    "attempts"
+                };
+                format!("no quiet result after {} {attempts}", job.attempt)
+            } else {
+                "retry payload is unavailable".into()
+            };
+            let message = format!("timing disturbed by {reason}; {why}");
+            cap_message = Some(message);
+            code = 75;
+            outcome = "disturbed";
+        }
+        // The launch failed before _exec consumed the payload.
+        let state = if job.error_message.is_some() && self.env_file(job.id).exists() {
+            "interrupted"
+        } else {
+            "done"
+        };
+        db::finish(
+            &mut self.db,
+            job.id,
+            state,
+            outcome,
+            code,
+            Some(record),
+            cap_message.as_deref(),
+        )?;
+        self.discard_env(job.id);
+        if !job.blocking
+            && let Some(message) = cap_message
+        {
+            self.attempt_message(job, message);
+        }
+        Ok(())
+    }
+
+    fn attempt_message(&self, job: &Job, message: String) {
+        if job.blocking {
+            if let Some(caller) = self.callers.get(&job.id) {
+                let _ = caller.reply.try_send(Response::Message { message });
+            }
+        } else if let Err(error) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&job.log_path)
+            .and_then(|mut log| writeln!(log, "headroom: {message}"))
+        {
+            eprintln!("hr: job {} log: {error}", job.id);
+        }
+    }
+
     fn send_exit(reply: &Reply, job: &Job) {
         if let Some(message) = &job.error_message {
             let _ = reply.try_send(Response::Message {
                 message: message.clone(),
             });
-        }
-        if job.disturbed {
-            let _ = reply.try_send(Response::Disturbed);
         }
         let _ = reply.try_send(Response::Exit {
             code: job.exit_code.unwrap_or(1),
@@ -575,7 +688,7 @@ impl Daemon<'_> {
                     .as_secs_f64(),
             );
             usage.previous = reading;
-            let group = self.batch.join(self.paths.unit(job.id));
+            let group = self.batch.join(self.paths.unit(job.id, job.attempt));
             let quiet_due = usage.quiet.as_ref().is_some_and(|quiet| {
                 quiet
                     .previous
@@ -633,11 +746,13 @@ impl Daemon<'_> {
         Ok(())
     }
 
-    fn finish_usage(&mut self, id: i64, record: &ResultRecord) -> Fallible<(bool, bool)> {
-        let (gone, mut disturbed, stamp, existing, quiet): (bool, bool, Option<String>, String, bool) =
-            self.db.query_row("SELECT caller_gone,disturbed,activity_generation,measurement,quiet FROM jobs WHERE id=?",
-                [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
-        let mut usage = self.usage.remove(&id);
+    fn finish_usage(&mut self, job: &Job, record: &ResultRecord) -> Fallible<Option<String>> {
+        let existing: String =
+            self.db
+                .query_row("SELECT measurement FROM jobs WHERE id=?", [job.id], |row| {
+                    row.get(0)
+                })?;
+        let mut usage = self.usage.remove(&job.id);
         if let Some(usage) = &mut usage
             && let Some((wall, ticks)) = record.finished.zip(record.host_ticks)
             && wall >= usage.previous.wall
@@ -663,27 +778,13 @@ impl Daemon<'_> {
         if fields["cpu_max_at_start"].is_null() {
             fields["cpu_max_at_start"] = record.batch_cpu_max.clone().into();
         }
-        if quiet {
-            let current = self.activity_stamp()?;
-            let before: Option<ActivityStamp> = stamp
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .ok()
-                .flatten();
-            let mut events = Vec::new();
-            if let Some(before) = &before {
-                for (kind, changed) in [
-                    ("foreground", before.1 != current.1),
-                    ("hold", before.2 != current.2),
-                    ("reservation", before.3 != current.3),
-                ] {
-                    if changed {
-                        events.push(kind);
-                    }
-                }
-            }
-            let changed = before.is_some_and(|before| before.0 != current.0);
+        let mut reason = job.disturbance_reason.clone();
+        if job.quiet {
+            let changes =
+                ActivityChanges::since(job.activity_generation.as_deref(), &self.activity_stamp()?);
+            let outside_disturbed = saved["quiet_diagnostics"]["outside_busy_seconds"]
+                .as_f64()
+                .is_some_and(|seconds| seconds > 0.0);
             let fallback = QuietUsage {
                 limit: self.config.quiet_external_cpus,
                 allowed: self.cpus.len(),
@@ -698,7 +799,12 @@ impl Daemon<'_> {
                 .as_ref()
                 .and_then(|usage| usage.quiet.as_ref())
                 .unwrap_or(&fallback)
-                .diagnostics(&events, changed, gone, disturbed);
+                .diagnostics(
+                    &changes.events,
+                    changes.generation_changed,
+                    job.caller_gone,
+                    outside_disturbed,
+                );
             if usage.is_none() && saved["quiet_diagnostics"].is_object() {
                 for field in [
                     "outside_cpu_limit",
@@ -711,24 +817,51 @@ impl Daemon<'_> {
                     info[field] = saved["quiet_diagnostics"][field].clone();
                 }
             }
-            disturbed |= info["disturbance_reasons"]
-                .as_array()
-                .is_some_and(|reasons| !reasons.is_empty());
+            if reason.is_none() {
+                reason = changes
+                    .reason(
+                        outside_disturbed
+                            || info["outside_busy_seconds"]
+                                .as_f64()
+                                .is_some_and(|seconds| seconds > 0.0),
+                    )
+                    .map(str::to_owned);
+            }
             fields["quiet_diagnostics"] = info;
         }
         self.db.execute(
             "UPDATE jobs SET measurement=?,disturbed=? WHERE id=?",
-            params![fields.to_string(), disturbed, id],
+            params![fields.to_string(), reason.is_some(), job.id],
         )?;
-        Ok((gone, disturbed))
+        Ok(reason)
     }
 
     fn env_file(&self, id: i64) -> PathBuf {
         self.paths.runtime.join("env").join(id.to_string())
     }
 
+    fn retry_env_file(&self, id: i64) -> PathBuf {
+        self.env_file(id).with_extension("retry")
+    }
+
+    fn prepare_env(&self, job: &Job) -> io::Result<()> {
+        if job.quiet {
+            // _exec consumes its launch link as usual. Keep a second link to the
+            // private payload until the quiet submission reaches a terminal state.
+            let launch = self.env_file(job.id);
+            let retry = self.retry_env_file(job.id);
+            if !retry.try_exists()? {
+                fs::hard_link(launch, retry)?;
+            } else if !launch.try_exists()? {
+                fs::hard_link(retry, launch)?;
+            }
+        }
+        Ok(())
+    }
+
     fn discard_env(&self, id: i64) {
         let _ = fs::remove_file(self.env_file(id));
+        let _ = fs::remove_file(self.retry_env_file(id));
     }
 
     async fn recover(&mut self) -> Fallible<()> {
@@ -736,22 +869,22 @@ impl Daemon<'_> {
         self.ingest()?;
         let jobs = db::jobs(&self.db, None)?;
         for unit in &units {
-            if !jobs.iter().any(|job| self.paths.unit(job.id) == *unit) {
+            if !jobs
+                .iter()
+                .any(|job| self.paths.unit(job.id, job.attempt) == *unit)
+            {
                 eprintln!("hr: unknown systemd unit {unit}");
             }
         }
         for job in jobs {
+            if job.finished() {
+                self.discard_env(job.id);
+            }
             if matches!(job.state.as_str(), "launching" | "running") {
-                if units.contains(&self.paths.unit(job.id)) {
+                if units.contains(&self.paths.unit(job.id, job.attempt)) {
                     self.running(job.id)?;
                 } else {
-                    self.discard_env(job.id);
-                    let gone: bool = self.db.query_row(
-                        "SELECT caller_gone FROM jobs WHERE id=?",
-                        [job.id],
-                        |row| row.get(0),
-                    )?;
-                    let code = if gone { 125 } else { 1 };
+                    let code = if job.caller_gone { 125 } else { 1 };
                     db::finish(
                         &mut self.db,
                         job.id,
@@ -759,7 +892,9 @@ impl Daemon<'_> {
                         "interrupted",
                         code,
                         None,
+                        None,
                     )?;
+                    self.discard_env(job.id);
                 }
             }
         }
@@ -783,7 +918,8 @@ impl Daemon<'_> {
             return Err("invalid submission".into());
         }
         let tx = self.db.transaction()?;
-        let id = db::insert(&tx, &job)?;
+        let memory = crate::history_model::estimate(&tx, job.rule_id.as_deref(), job.memory_gib)?;
+        let id = db::insert(&tx, &job, memory)?;
         let log = if job.blocking {
             String::new()
         } else {
@@ -809,29 +945,49 @@ impl Daemon<'_> {
         Ok(Response::Submitted { id })
     }
 
-    fn launch(&mut self, mut job: Job, pin_cpu: Option<usize>) -> Fallible<()> {
+    fn launch(
+        &mut self,
+        mut job: Job,
+        pin_cpu: Option<usize>,
+        backfill_seconds: Option<f64>,
+        stamp: &ActivityStamp,
+    ) -> Fallible<()> {
+        if let Err(error) = self.prepare_env(&job) {
+            db::finish(
+                &mut self.db,
+                job.id,
+                "interrupted",
+                "interrupted",
+                1,
+                None,
+                Some(&format!("could not prepare launch payload: {error}")),
+            )?;
+            self.discard_env(job.id);
+            return Ok(());
+        }
         job.pin_cpu = pin_cpu.map(|cpu| cpu as u32);
         let generation = job
             .quiet
-            .then(|| self.activity_stamp())
-            .transpose()?
-            .map(|stamp| serde_json::to_string(&stamp))
+            .then(|| serde_json::to_string(stamp))
             .transpose()?;
         let tx = self.db.transaction()?;
         db::wait_reason(&tx, job.id, None)?;
         tx.execute(
-            "UPDATE jobs SET state='launching',pin_cpu=?,activity_generation=?,started=unixepoch('subsec') WHERE id=?",
-            params![job.pin_cpu, generation, job.id],
+            "UPDATE jobs SET state='launching',pin_cpu=?,activity_generation=?,backfill_seconds=?,started=unixepoch('subsec') WHERE id=?",
+            params![job.pin_cpu, generation, backfill_seconds, job.id],
         )?;
         tx.commit()?;
         crash_at("after-launching-write");
         let prelaunch = job.wait_category.as_ref().and(self.host_interval_pct);
         self.start_usage(&job, prelaunch)?;
         self.pending_launches.insert(job.id);
-        let streams = self
-            .callers
-            .get_mut(&job.id)
-            .and_then(|caller| caller.streams.take());
+        let streams = self.callers.get_mut(&job.id).and_then(|caller| {
+            if job.quiet {
+                caller.streams.clone()
+            } else {
+                caller.streams.take()
+            }
+        });
         let bus = self.manager.inner().connection().clone();
         let paths = self.paths.clone();
         let executable = self.executable.clone();
@@ -847,7 +1003,7 @@ impl Daemon<'_> {
                     &job,
                     factor,
                     streams
-                        .as_ref()
+                        .as_deref()
                         .map(|[out, err]| [out.as_fd(), err.as_fd()]),
                 )
                 .await
@@ -870,24 +1026,29 @@ impl Daemon<'_> {
             )?;
         }
         self.ingest()?;
-        if self.require_job(id)?.finished() {
+        let job = self.require_job(id)?;
+        if job.finished() || job.state == "waiting" {
             return Ok(());
         }
         if result.is_err() {
             // A timeout can leave a unit running. Keep tracking that unit.
             if !systemd::units(&self.manager, &self.paths)
                 .await?
-                .contains(&self.paths.unit(id))
+                .contains(&self.paths.unit(id, job.attempt))
             {
                 self.ingest()?;
-                self.discard_env(id);
                 self.usage.remove(&id);
-                let code = if self.require_job(id)?.blocking && stop {
-                    125
-                } else {
-                    1
-                };
-                db::finish(&mut self.db, id, "interrupted", "interrupted", code, None)?;
+                let code = if job.caller_gone { 125 } else { 1 };
+                db::finish(
+                    &mut self.db,
+                    id,
+                    "interrupted",
+                    "interrupted",
+                    code,
+                    None,
+                    None,
+                )?;
+                self.discard_env(id);
                 return Ok(());
             }
         }
@@ -905,23 +1066,23 @@ impl Daemon<'_> {
             }
         }
         if stop {
-            self.stop_running(id).await?;
+            self.stop_running(&job).await?;
         } else if let Some(caller) = self.callers.get(&id) {
             let _ = caller.reply.try_send(Response::Running);
         }
         Ok(())
     }
 
-    async fn stop_running(&mut self, id: i64) -> Fallible<()> {
-        if self.pending_launches.contains(&id) {
-            self.stop_after_launch.insert(id);
+    async fn stop_running(&mut self, job: &Job) -> Fallible<()> {
+        if self.pending_launches.contains(&job.id) {
+            self.stop_after_launch.insert(job.id);
         } else if let Err(error) = self
             .manager
-            .stop_unit(&self.paths.unit(id), "replace")
+            .stop_unit(&self.paths.unit(job.id, job.attempt), "replace")
             .await
         {
             self.ingest()?;
-            if !self.require_job(id)?.finished() {
+            if !self.require_job(job.id)?.finished() {
                 return Err(error.into());
             }
         }
@@ -939,6 +1100,7 @@ impl Daemon<'_> {
                 "canceled_before_launch",
                 125,
                 None,
+                None,
             )?;
             self.discard_env(job.id);
         } else {
@@ -946,7 +1108,7 @@ impl Daemon<'_> {
                 "UPDATE jobs SET caller_gone=1 WHERE id=? AND NOT caller_gone",
                 [job.id],
             )?;
-            if let Err(error) = self.stop_running(job.id).await {
+            if let Err(error) = self.stop_running(&job).await {
                 eprintln!("hr: stop {}: {error}", job.id);
             }
         }
@@ -969,6 +1131,52 @@ impl Daemon<'_> {
             };
             if gone {
                 self.caller_gone(job).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop_disturbed_runs(&mut self) -> Fallible<()> {
+        for job in db::active(&self.db)? {
+            if !job.quiet
+                || job.state != "running"
+                || job.caller_gone
+                || job.cancel_requested
+                || job.error_message.is_some()
+                || self.disturbance_stops.contains(&job.id)
+            {
+                continue;
+            }
+            if job.disturbance_reason.is_none() {
+                let changes = ActivityChanges::since(
+                    job.activity_generation.as_deref(),
+                    &self.activity_stamp()?,
+                );
+                let Some(reason) = changes.reason(job.disturbed) else {
+                    continue;
+                };
+                self.db.execute(
+                    "UPDATE jobs SET disturbance_reason=? WHERE id=?",
+                    params![reason, job.id],
+                )?;
+            }
+            // The main process may already have exited. Targeting it alone
+            // leaves ExecStopPost free to record the result as systemd cleans
+            // up the rest of the service cgroup.
+            let unit = self.paths.unit(job.id, job.attempt);
+            match self.manager.kill_unit(&unit, "main", libc::SIGKILL).await {
+                Ok(()) => {
+                    self.disturbance_stops.insert(job.id);
+                }
+                Err(error) => {
+                    self.ingest()?;
+                    if self.require_job(job.id)?.state == "running" {
+                        eprintln!(
+                            "hr: could not stop disturbed attempt for job {}: {error}",
+                            job.id
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -1007,7 +1215,7 @@ impl Daemon<'_> {
                         Self::send_exit(&reply, &job);
                         return Ok(None);
                     }
-                    if job.state != "waiting" {
+                    if job.state != "waiting" && !job.quiet {
                         caller.streams = None;
                     }
                     self.callers.insert(id, caller);
@@ -1032,11 +1240,14 @@ impl Daemon<'_> {
                             "canceled_before_launch",
                             125,
                             None,
+                            None,
                         )?;
                         self.discard_env(id);
                         self.quiet_windows.remove(&id);
                     } else if !job.finished() {
-                        self.stop_running(id).await?;
+                        self.db
+                            .execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", [id])?;
+                        self.stop_running(&job).await?;
                     }
                     self.ingest()?;
                     Response::Ok
@@ -1066,15 +1277,41 @@ impl Daemon<'_> {
         db::job(&self.db, id)?.ok_or_else(|| format!("unknown job {id}").into())
     }
 
+    fn predicted_runtime(&mut self, rule_id: Option<&str>) -> Fallible<Option<f64>> {
+        let Some(rule_id) = rule_id else {
+            return Ok(None);
+        };
+        if let Some((at, runtime)) = self.runtimes.get(rule_id)
+            && at.elapsed() < Duration::from_secs(RUNTIME_CACHE_SECONDS)
+        {
+            return Ok(*runtime);
+        }
+        let runtime = crate::history_model::predicted_runtime(&self.db, rule_id)?;
+        self.runtimes
+            .insert(rule_id.to_owned(), (Instant::now(), runtime));
+        Ok(runtime)
+    }
+
     fn launch_waiting(&mut self, tick: bool) -> Fallible<()> {
         let jobs = db::active(&self.db)?;
+        let mut runtimes = HashMap::new();
+        for job in &jobs {
+            runtimes.insert(job.id, self.predicted_runtime(job.rule_id.as_deref())?);
+        }
+        let wall = host::wall_time();
         let running: Vec<_> = jobs
             .iter()
             .filter(|job| matches!(job.state.as_str(), "launching" | "running"))
             .map(|job| admission::RunningJob {
+                id: job.id,
                 quiet: job.quiet,
                 memory_gib: job.memory_gib,
                 pin_cpu: job.pin_cpu.map(|cpu| cpu as usize),
+                exclusive: &job.exclusive,
+                remaining_seconds: job.backfill_seconds.or(runtimes[&job.id]).map(|runtime| {
+                    runtime - job.started.map_or(0., |started| (wall - started).max(0.))
+                }),
+                backfilled: job.backfill_seconds.is_some(),
             })
             .collect();
         let Some((snapshot, reading)) = &self.snapshot else {
@@ -1114,6 +1351,9 @@ impl Daemon<'_> {
             cpu: self.outside.raw_cpus,
             memory_bytes: self.outside.resources.memory_bytes,
         };
+        // Capture activity before reading the admission gates so a new hold
+        // or reservation between admission and exec is visible to the runner.
+        let activity = self.activity_stamp()?;
         let mut reservations = user_work::reserved(&self.paths.control, host::wall_time())?;
         let handoff = self.handoff.update(
             &self.paths.control,
@@ -1138,37 +1378,42 @@ impl Daemon<'_> {
         let reservation = self.handoff.reserving(&reservations).then(|| {
             admission::Reservation::new(&self.config, self.cpus.len(), snapshot.mem_total_bytes)
         });
-        let make_waiting = |job: &Job, quiet_window| admission::WaitingJob {
-            id: job.id,
-            quiet: job.quiet,
-            memory_gib: job.memory_gib,
-            pin_cpu: job.pin_cpu.map(|cpu| {
-                if cpu == u32::MAX {
-                    admission::PinRequest::Auto
-                } else {
-                    admission::PinRequest::Explicit(cpu as usize)
-                }
-            }),
-            quiet_window,
-        };
-        let mut waiting = Vec::new();
-        let mut rows = HashMap::new();
-        for job in jobs.iter().filter(|job| job.state == "waiting") {
-            if self.unacknowledged.contains_key(&job.id)
-                || (job.blocking && !self.callers.contains_key(&job.id))
-            {
-                // Preserve the position of an unattached quiet job during restart.
-                if job.quiet {
-                    break;
-                }
-                continue;
-            }
-            waiting.push(make_waiting(
-                job,
-                self.quiet_windows.get(&job.id).cloned().unwrap_or_default(),
-            ));
-            rows.insert(job.id, job);
-        }
+        let rows: HashMap<_, _> = jobs
+            .iter()
+            .filter(|job| job.state == "waiting")
+            .map(|job| (job.id, job))
+            .collect();
+        let waiting: Vec<_> = jobs
+            .iter()
+            .filter(|job| job.state == "waiting")
+            .map(|job| admission::WaitingJob {
+                id: job.id,
+                quiet: job.quiet,
+                memory_gib: job.memory_gib,
+                pin_cpu: job.pin_request.map(|cpu| {
+                    if cpu == u32::MAX {
+                        admission::PinRequest::Auto
+                    } else {
+                        admission::PinRequest::Explicit(cpu as usize)
+                    }
+                }),
+                quiet_window: {
+                    let window = self.quiet_windows.get(&job.id).cloned().unwrap_or_default();
+                    if let Some(queued_at) = job.queued_at {
+                        window.for_retry(
+                            self.config.quiet_external_cpus,
+                            now + (queued_at - reading.wall),
+                        )
+                    } else {
+                        window
+                    }
+                },
+                exclusive: &job.exclusive,
+                awaiting_caller: self.unacknowledged.contains_key(&job.id)
+                    || (job.blocking && !self.callers.contains_key(&job.id)),
+                runtime_seconds: runtimes[&job.id],
+            })
+            .collect();
         let quota = outside.batch_cpu_limit(self.cpus.len(), reservation);
         if let Err(error) =
             user_work::set_batch_quota(&self.paths.control, &self.batch.join("cpu.max"), quota)
@@ -1193,7 +1438,7 @@ impl Daemon<'_> {
             allowed_cpus: &self.cpus,
             topology: &self.topology,
             now,
-            generation: &control::generation(&self.paths.control)?,
+            generation: &activity.0,
         };
         if timeline_due {
             self.last_timeline = Some(reading.clock);
@@ -1209,22 +1454,14 @@ impl Daemon<'_> {
                 )?;
             }
             if !jobs.is_empty() {
-                let mut queue = jobs.iter().filter(|job| job.state == "waiting");
-                let next = queue.next();
-                let depth = queue.count() + usize::from(next.is_some());
+                let next = waiting.first();
                 let executing_tokens: Vec<_> = jobs
                     .iter()
                     .filter(|job| job.state == "running")
-                    .map(|job| job.id.to_string())
+                    .map(|job| attempt_token(job.id, job.attempt))
                     .collect();
-                let candidate = next.map(|job| {
-                    make_waiting(
-                        job,
-                        self.quiet_windows.get(&job.id).cloned().unwrap_or_default(),
-                    )
-                });
                 let (would_admit, reason, reason_category) =
-                    match admission::extra_slot(&input, candidate.as_slice()) {
+                    match admission::extra_slot(&input, &waiting) {
                         Some(Decision::Launch { .. }) => (Some(true), None, None),
                         Some(Decision::Wait(reason)) => {
                             (Some(false), Some(reason.message), Some(reason.category))
@@ -1239,12 +1476,12 @@ impl Daemon<'_> {
                         occupied_slots: running.len(),
                         executing: executing_tokens.len(),
                         executing_tokens,
-                        queue_depth: depth,
+                        queue_depth: waiting.len(),
                         next_job: next.map(|job| job.id),
                         would_admit,
                         reason,
                         reason_category,
-                        next_token: next.map(|job| job.id.to_string()),
+                        next_token: next.map(|job| attempt_token(job.id, rows[&job.id].attempt)),
                         next_memory_gib: next.map(|job| job.memory_gib),
                         next_quiet: next.map(|job| job.quiet),
                     },
@@ -1253,7 +1490,7 @@ impl Daemon<'_> {
         }
         for result in admission::admit(&input, &waiting) {
             let id = result.id;
-            let job = rows.remove(&id).expect("decision has a waiting row");
+            let job = rows[&id];
             match result.decision {
                 Decision::Wait(reason) => {
                     db::wait_reason(&self.db, id, Some(&reason))?;
@@ -1279,12 +1516,12 @@ impl Daemon<'_> {
                         "UPDATE jobs SET error_message=? WHERE id=?",
                         params![message, id],
                     )?;
-                    db::finish(&mut self.db, id, "done", "admission_error", 1, None)?;
+                    db::finish(&mut self.db, id, "done", "admission_error", 1, None, None)?;
                     self.discard_env(id);
                 }
                 Decision::Launch { pin_cpu } => {
                     self.quiet_windows.remove(&id);
-                    self.launch(job.clone(), pin_cpu)?;
+                    self.launch(job.clone(), pin_cpu, result.backfill_seconds, &activity)?;
                 }
             }
         }
@@ -1298,6 +1535,7 @@ impl Daemon<'_> {
             self.sample()?;
         }
         self.reap_callers().await?;
+        self.stop_disturbed_runs().await?;
         if !stopping {
             self.launch_waiting(tick)?;
         }
@@ -1308,6 +1546,17 @@ impl Daemon<'_> {
             }
         }
         self.ingest()?;
+        if tick
+            && !stopping
+            && let Err(error) = self.outside_detector.scan(
+                &mut self.db,
+                Path::new("/proc"),
+                &self.paths.config,
+                &self.config,
+            )
+        {
+            eprintln!("hr: could not scan outside agent work: {error}");
+        }
         Ok(())
     }
 
@@ -1356,6 +1605,14 @@ pub async fn run(paths: Paths) -> Fallible<()> {
     let cpus = host::sched_getaffinity(0)?;
     let topology = host::cpu_topology(Path::new("/sys"), &cpus);
     let config = crate::client::load_config(&paths.config).unwrap_or_default();
+    match config::heavy_rules(&paths.config)
+        .map_err(Into::into)
+        .and_then(|rules| crate::history_model::link_untagged(&db, &rules))
+    {
+        Ok(0) => {}
+        Ok(linked) => eprintln!("hr: linked {linked} earlier jobs to their heavy rules"),
+        Err(error) => eprintln!("hr: could not link earlier jobs to heavy rules: {error}"),
+    }
     let handoff = user_work::Handoff::load(&paths.control)?;
     let mut daemon = Daemon {
         paths: Arc::new(paths),
@@ -1371,14 +1628,17 @@ pub async fn run(paths: Paths) -> Fallible<()> {
         topology,
         started: Instant::now(),
         quiet_windows: HashMap::new(),
+        runtimes: HashMap::new(),
         events: tx.clone(),
         pending_launches: BTreeSet::new(),
         stop_after_launch: BTreeSet::new(),
+        disturbance_stops: BTreeSet::new(),
         snapshot: None,
         host_interval_pct: None,
         pending_timeline: None,
         last_timeline: None,
         outside: admission::OutsideUsage::default(),
+        outside_detector: outside_work::Detector::default(),
         handoff,
         usage: HashMap::new(),
     };

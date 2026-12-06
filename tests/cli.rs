@@ -399,6 +399,241 @@ fn shell_shim_passes_through_outside_agents_and_inside_jobs() {
 }
 
 #[test]
+fn match_explains_repo_and_global_rules_without_running_the_command() {
+    let instance = Instance::new();
+    let checkout = instance.root.join("checkout");
+    let git_dir = checkout.join(".git");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::write(
+        git_dir.join("config"),
+        "[remote \"origin\"]\n    url = git@github.com:owner/strut.git\n",
+    )
+    .unwrap();
+    let heavy = instance.root.join("config/heavy.toml");
+    fs::write(
+        &heavy,
+        r#"
+[[command]]
+match = ["sh", "-c"]
+[[repo."github.com/owner/strut".command]]
+match = ["sh", "-c"]
+unless = ["prepare*"]
+when_env = { BENCH_MODE = "measure" }
+memory = 6
+quiet = true
+pin_cpu = "auto"
+"#,
+    )
+    .unwrap();
+    let matched = |cwd: &Path, mode: &str, args: &[&str]| {
+        success(
+            instance
+                .command()
+                .current_dir(cwd)
+                .env("BENCH_MODE", mode)
+                .args(["match", "--"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let command = &["/bin/sh", "-c", "touch ran"];
+    let scoped = matched(&checkout, "measure", command);
+    for line in [
+        "Matched repo \"github.com/owner/strut\" rule #1",
+        "  match = [\"sh\", \"-c\"]",
+        "  unless = [\"prepare*\"]",
+        "  when_env = {\"BENCH_MODE\": \"measure\"}",
+        "  memory = 6 GiB",
+        "  memory source = configured",
+        "  quiet = true",
+        "  pin_cpu = auto",
+    ] {
+        assert!(scoped.lines().any(|actual| actual == line), "{scoped}");
+    }
+    for (cwd, mode, args) in [
+        (instance.root.as_path(), "measure", command.as_slice()),
+        (checkout.as_path(), "other", command.as_slice()),
+        (
+            checkout.as_path(),
+            "measure",
+            &["sh", "-c", "touch ran", "prepare-data"],
+        ),
+    ] {
+        let global = matched(cwd, mode, args);
+        assert!(global.starts_with("Matched global rule #1\n"), "{global}");
+        assert!(global.contains("memory = 0.05 GiB"), "{global}");
+    }
+    assert_eq!(
+        matched(&checkout, "measure", &["sh", "-c", "touch ran", "--help"]),
+        "Skipped by skip list (\"--help\"). Runs directly.\n"
+    );
+    assert_eq!(
+        matched(&checkout, "measure", &["unlisted-program"]),
+        "No matching rule. Runs directly.\n"
+    );
+    let contents = fs::read_to_string(&heavy).unwrap();
+    fs::write(&heavy, format!("skip = ['--probe']\n{contents}")).unwrap();
+    assert_eq!(
+        matched(&checkout, "measure", &["sh", "-c", "touch ran", "--probe"]),
+        "Skipped by skip list (\"--probe\"). Runs directly.\n"
+    );
+    assert!(
+        matched(&checkout, "measure", &["sh", "-c", "touch ran", "--help"])
+            .starts_with("Matched repo ")
+    );
+    assert_eq!(instance.run(&["match", "--"]).status.code(), Some(2));
+    assert!(!checkout.join("ran").exists());
+    assert!(!instance.root.join("run").exists());
+}
+
+#[test]
+fn shim_submission_persists_the_learned_estimate() {
+    let mut instance = Instance::new();
+    let heavy = instance.root.join("config/heavy.toml");
+    fs::write(&heavy, "[[command]]\nmatch = ['true']\nmemory = 0.25\n").unwrap();
+    instance.start();
+    let match_rule = || success(instance.run(&["match", "--", "true"]));
+    assert!(match_rule().contains("memory source = configured"));
+    success(instance.run(&["_shim", "true"]));
+
+    let db = rusqlite::Connection::open(instance.root.join("state/scheduler.sqlite3")).unwrap();
+    let rule_id: String = db
+        .query_row("SELECT rule_id FROM jobs WHERE id=1", [], |row| row.get(0))
+        .unwrap();
+    assert!(!rule_id.is_empty());
+    db.execute_batch(r#"
+        BEGIN;
+        INSERT INTO jobs (state,argv,cwd,memory_gib,quiet,label,blocking,submitted,log_path,rule_id,exit_code)
+            SELECT 'done',argv,cwd,memory_gib,quiet,label,blocking,submitted,log_path,rule_id,0
+            FROM jobs CROSS JOIN (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) WHERE id=1;
+        INSERT INTO history SELECT id,'{"mean_rss_bytes":1073741824,"run_seconds":1}'
+            FROM jobs WHERE id BETWEEN 2 AND 4;
+        COMMIT;
+    "#).unwrap();
+    fs::write(&heavy, "[[command]]\nmatch = ['true']\nmemory = 0.5\n").unwrap();
+    assert!(match_rule().contains("memory = 1.25 GiB\n  memory source = learned from 3 runs"));
+    success(instance.run(&["_shim", "true"]));
+    assert!(
+        success(instance.run(&["status", "5"])).contains("memory source = learned from 3 runs")
+    );
+    let saved: f64 = db
+        .query_row("SELECT memory_gib FROM jobs WHERE id=5", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(saved, 1.25);
+}
+
+#[test]
+fn suggest_groups_worktrees_and_uses_current_matching_rules() {
+    let mut instance = Instance::new();
+    assert_eq!(success(instance.run(&["suggest", "--json"])), "[]\n");
+    instance.start();
+    let db = rusqlite::Connection::open(instance.root.join("state/scheduler.sqlite3")).unwrap();
+    let repo = "github.com/owner/strut";
+    for (pid, cwd, args, matched_env) in [
+        (
+            1,
+            "/repo/main",
+            vec!["/repo/main/.venv/bin/python", "build.py"],
+            serde_json::json!({}),
+        ),
+        (
+            2,
+            "/repo/worktree",
+            vec!["/repo/worktree/.venv/bin/python", "build.py"],
+            serde_json::json!({}),
+        ),
+        (
+            3,
+            "/repo/worktree",
+            vec!["python", "covered.py"],
+            serde_json::json!({"MODE":"build"}),
+        ),
+        (
+            4,
+            "/repo/worktree",
+            vec!["python", "build.py", "--help"],
+            serde_json::json!({}),
+        ),
+    ] {
+        let command = serde_json::json!({"argv":args,"cwd":cwd,
+            "repo":{"origin":repo,"common_dir":"/repo/main/.git"},"matched_env":matched_env});
+        db.execute(
+            "INSERT INTO outside_processes VALUES ('boot',?,100,?,?,15,20,?)",
+            rusqlite::params![pid, command.to_string(), 1_073_741_824_i64 * pid, pid],
+        )
+        .unwrap();
+    }
+    let heavy = instance.root.join("config/heavy.toml");
+    fs::write(
+        &heavy,
+        r#"
+        [[repo."/repo/main/.git".command]]
+        match = ["python", "covered.py"]
+        when_env = { MODE = "build" }
+    "#,
+    )
+    .unwrap();
+    let json = success(instance.run(&["suggest", "--json"]));
+    let groups: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["repo_key"], repo);
+    assert_eq!(groups[0]["count"], 2);
+    assert_eq!(groups[0]["memory_gib"], 2.);
+    assert_eq!(groups[0]["cwd"], "/repo/worktree");
+    let paste = success(instance.run(&["suggest"]));
+    assert!(paste.contains("[[repo.\"github.com/owner/strut\".command]]"));
+    assert!(paste.contains("match = [\"python\", \"build.py\"]"));
+    let current = fs::read_to_string(&heavy).unwrap();
+    fs::write(&heavy, format!("{current}\n{paste}")).unwrap();
+    assert_eq!(success(instance.run(&["suggest", "--json"])), "[]\n");
+}
+
+#[test]
+fn shim_skips_help_but_explicit_submissions_queue_it() {
+    let mut instance = Instance::new();
+    fs::write(
+        instance.root.join("config/heavy.toml"),
+        "[[command]]\nmatch = ['sh', '-c']\n",
+    )
+    .unwrap();
+    success(instance.run(&["shims"]));
+    let bin = instance.root.join(".local/bin");
+    let print_arg = "printf '%s\\n' \"$1\"";
+    let args = ["-c", print_arg, "sh", "--help"];
+    let shim = Command::new(bin.join("sh"))
+        .envs(instance.environment())
+        .env("HEADROOM_RUST_BIN", HR)
+        .env("CLAUDECODE", "1")
+        .env_remove("HEADROOM_ACTIVE")
+        .env(
+            "PATH",
+            std::env::join_paths([bin.as_path(), Path::new("/bin"), Path::new("/usr/bin")])
+                .unwrap(),
+        )
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(success(shim), "--help\n");
+
+    instance.start();
+    let argv = ["/bin/sh", "-c", print_arg, "sh", "--help"];
+    let blocking = instance
+        .command()
+        .args(["run", "--"])
+        .args(argv)
+        .output()
+        .unwrap();
+    assert_eq!(success(blocking), "--help\n");
+    let detached = instance.command().arg("--").args(argv).output().unwrap();
+    let id = success(detached);
+    success(instance.wait(id.trim(), "10"));
+    assert_eq!(success(instance.run(&["log", id.trim()])), "--help\n");
+}
+
+#[test]
 fn live_status_renders_and_restores_terminal_on_sigint() {
     let mut instance = Instance::new();
     instance.start();

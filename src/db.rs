@@ -10,12 +10,15 @@ pub struct Job {
     pub state: String,
     pub cwd: String,
     pub memory_gib: f64,
+    pub rule_id: Option<String>,
     pub pin_cpu: Option<u32>,
+    pub pin_request: Option<u32>,
     pub label: String,
     pub exit_code: Option<i32>,
     pub log_path: String,
     pub blocking: bool,
     pub quiet: bool,
+    pub exclusive: Vec<String>,
     pub client_pid: Option<u32>,
     pub client_start: Option<i64>,
     pub wait_reason: Option<String>,
@@ -23,6 +26,16 @@ pub struct Job {
     pub service_result: Option<String>,
     pub error_message: Option<String>,
     pub disturbed: bool,
+    pub attempt: u32,
+    pub queued_at: Option<f64>,
+    pub activity_generation: Option<String>,
+    pub disturbance_reason: Option<String>,
+    pub caller_gone: bool,
+    pub cancel_requested: bool,
+    /// Wall-clock launch time of the current attempt.
+    pub started: Option<f64>,
+    /// Predicted runtime when this attempt was launched ahead of a waiting quiet job.
+    pub backfill_seconds: Option<f64>,
 }
 
 impl Job {
@@ -83,6 +96,66 @@ pub fn open(paths: &Paths) -> Fallible<Connection> {
             INSERT INTO migrations VALUES (3);
         ")?;
     }
+    if version < 4 {
+        migration.execute_batch(
+            "
+            ALTER TABLE jobs ADD COLUMN exclusive_resources TEXT NOT NULL DEFAULT '[]';
+            INSERT INTO migrations VALUES (4);
+        ",
+        )?;
+    }
+    if version < 5 {
+        migration.execute_batch(
+            "
+            ALTER TABLE jobs ADD COLUMN rule_id TEXT;
+            ALTER TABLE jobs ADD COLUMN memory_sample_runs INTEGER;
+            CREATE INDEX jobs_rule_success ON jobs(rule_id)
+                WHERE rule_id IS NOT NULL AND state='done' AND exit_code=0 AND disturbed=0;
+            INSERT INTO migrations VALUES (5);
+        ",
+        )?;
+    }
+    if version < 6 {
+        migration.execute_batch(
+            "
+            CREATE TABLE outside_processes (
+                boot_id TEXT NOT NULL, pid INTEGER NOT NULL, start_ticks INTEGER NOT NULL,
+                command TEXT NOT NULL, peak_rss_bytes INTEGER NOT NULL, cpu_seconds REAL NOT NULL,
+                duration_seconds REAL NOT NULL, last_seen REAL NOT NULL,
+                PRIMARY KEY (boot_id,pid,start_ticks)
+            ) WITHOUT ROWID;
+            INSERT INTO migrations VALUES (6);
+        ",
+        )?;
+    }
+    if version < 7 {
+        migration.execute_batch(
+            "
+            ALTER TABLE jobs ADD COLUMN pin_request INTEGER;
+            UPDATE jobs SET pin_request=pin_cpu;
+            ALTER TABLE jobs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE jobs ADD COLUMN queued_at REAL;
+            ALTER TABLE jobs ADD COLUMN retry_reason TEXT;
+            ALTER TABLE jobs ADD COLUMN disturbance_reason TEXT;
+            ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;
+            CREATE TABLE history_attempts (
+                job_id INTEGER NOT NULL REFERENCES jobs(id),
+                attempt INTEGER NOT NULL,
+                record TEXT NOT NULL,
+                PRIMARY KEY (job_id, attempt)
+            );
+            INSERT INTO migrations VALUES (7);
+        ",
+        )?;
+    }
+    if version < 8 {
+        migration.execute_batch(
+            "
+            ALTER TABLE jobs ADD COLUMN backfill_seconds REAL;
+            INSERT INTO migrations VALUES (8);
+        ",
+        )?;
+    }
     migration.commit()?;
     Ok(db)
 }
@@ -95,16 +168,32 @@ pub fn read_only(paths: &Paths) -> Fallible<Connection> {
 }
 
 pub fn history_records(db: &Connection) -> rusqlite::Result<Vec<String>> {
-    db.prepare("SELECT record FROM history ORDER BY rowid")?
+    let has_attempts: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='history_attempts')",
+        [],
+        |row| row.get(0),
+    )?;
+    let query = if has_attempts {
+        "SELECT record FROM history_attempts UNION ALL SELECT record FROM history"
+    } else {
+        "SELECT record FROM history ORDER BY rowid"
+    };
+    db.prepare(query)?
         .query_map([], |row| row.get(0))?
         .collect()
 }
 
-pub fn insert(db: &Connection, job: &Submission) -> Fallible<i64> {
+pub fn insert(
+    db: &Connection,
+    job: &Submission,
+    memory: crate::history_model::MemoryEstimate,
+) -> Fallible<i64> {
     Ok(db.query_row(
-        "INSERT INTO jobs(state,argv,cwd,memory_gib,quiet,pin_cpu,label,blocking,submitted,log_path)
-         VALUES ('waiting',?,?,?,?,?,?,?,unixepoch('subsec'),'') RETURNING id",
-        params![serde_json::to_string(&job.payload.argv)?,job.cwd,job.memory_gib,job.quiet,job.pin_cpu,job.label,job.blocking],
+        "INSERT INTO jobs(state,argv,cwd,memory_gib,quiet,pin_request,label,blocking,exclusive_resources,
+                          rule_id,memory_sample_runs,submitted,log_path)
+         VALUES ('waiting',?,?,?,?,?,?,?,?,?,?,unixepoch('subsec'),'') RETURNING id",
+        params![serde_json::to_string(&job.payload.argv)?,job.cwd,memory.gib,job.quiet,job.pin_cpu,
+                job.label,job.blocking,serde_json::to_string(&job.exclusive)?,job.rule_id,memory.sample_runs],
         |row| row.get(0),
     )?)
 }
@@ -118,30 +207,44 @@ pub fn active(db: &Connection) -> Fallible<Vec<Job>> {
 }
 
 fn select_jobs(db: &Connection, id: Option<i64>, active: bool) -> Fallible<Vec<Job>> {
-    let mut query = db.prepare_cached("SELECT id,state,cwd,pin_cpu,label,exit_code,log_path,memory_gib,blocking,quiet,client_pid,client_start,wait_reason,wait_category,service_result,error_message,disturbed FROM jobs WHERE (?1 IS NULL OR id=?1) AND (NOT ?2 OR state IN ('waiting','launching','running')) ORDER BY id")?;
-    Ok(query
-        .query_map(params![id, active], |row| {
-            Ok(Job {
-                id: row.get(0)?,
-                state: row.get(1)?,
-                cwd: row.get(2)?,
-                pin_cpu: row.get(3)?,
-                label: row.get(4)?,
-                exit_code: row.get(5)?,
-                log_path: row.get(6)?,
-                memory_gib: row.get(7)?,
-                blocking: row.get(8)?,
-                quiet: row.get(9)?,
-                client_pid: row.get(10)?,
-                client_start: row.get(11)?,
-                wait_reason: row.get(12)?,
-                wait_category: row.get(13)?,
-                service_result: row.get(14)?,
-                error_message: row.get(15)?,
-                disturbed: row.get(16)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?)
+    let mut query = db.prepare_cached("SELECT id,state,cwd,pin_cpu,label,exit_code,log_path,memory_gib,blocking,quiet,client_pid,client_start,wait_reason,wait_category,service_result,error_message,disturbed,exclusive_resources,rule_id,
+        pin_request,attempt,activity_generation,disturbance_reason,caller_gone,cancel_requested,queued_at,started,backfill_seconds
+        FROM jobs WHERE (?1 IS NULL OR id=?1) AND (NOT ?2 OR state IN ('waiting','launching','running')) ORDER BY id")?;
+    let mut rows = query.query(params![id, active])?;
+    let mut jobs = Vec::new();
+    while let Some(row) = rows.next()? {
+        jobs.push(Job {
+            id: row.get(0)?,
+            state: row.get(1)?,
+            cwd: row.get(2)?,
+            pin_cpu: row.get(3)?,
+            label: row.get(4)?,
+            exit_code: row.get(5)?,
+            log_path: row.get(6)?,
+            memory_gib: row.get(7)?,
+            blocking: row.get(8)?,
+            quiet: row.get(9)?,
+            client_pid: row.get(10)?,
+            client_start: row.get(11)?,
+            wait_reason: row.get(12)?,
+            wait_category: row.get(13)?,
+            service_result: row.get(14)?,
+            error_message: row.get(15)?,
+            disturbed: row.get(16)?,
+            exclusive: serde_json::from_str(&row.get::<_, String>(17)?)?,
+            rule_id: row.get(18)?,
+            pin_request: row.get(19)?,
+            attempt: row.get(20)?,
+            activity_generation: row.get(21)?,
+            disturbance_reason: row.get(22)?,
+            caller_gone: row.get(23)?,
+            cancel_requested: row.get(24)?,
+            queued_at: row.get(25)?,
+            started: row.get(26)?,
+            backfill_seconds: row.get(27)?,
+        });
+    }
+    Ok(jobs)
 }
 
 pub fn job(db: &Connection, id: i64) -> Fallible<Option<Job>> {
@@ -155,80 +258,123 @@ pub fn finish(
     outcome: &str,
     code: i32,
     record: Option<&ResultRecord>,
+    message: Option<&str>,
 ) -> Fallible<()> {
     let tx = db.transaction()?;
     wait_reason(&tx, id, None)?;
     let result = record.map(|record| record.service_result.as_str());
     let updated = tx.execute(
-        "UPDATE jobs SET state=?,exit_code=?,service_result=?,finished=unixepoch('subsec')
+        "UPDATE jobs SET state=?,exit_code=?,service_result=?,error_message=coalesce(?,error_message),
+            finished=unixepoch('subsec')
         WHERE id=? AND state IN ('waiting','launching','running')",
-        params![state, code, result, id],
+        params![state, code, result, message, id],
     )?;
     if updated != 0 {
-        let raw: String = tx.query_row(
-            "SELECT json_object('id',id,'token',CAST(id AS TEXT),'command',json(argv),
-                'quiet',json(CASE WHEN quiet THEN 'true' ELSE 'false' END),
-                'memory_gib',memory_gib,'submitted',submitted,'started',started,
-                'wait_seconds',max(0,coalesce(started,finished)-submitted),
-                'wait_seconds_by_reason',json(wait_seconds_by_reason),
-                'max_memory_shortfall_gib',json(memory_shortfalls),'exit_code',exit_code)
-             FROM jobs WHERE id=?",
-            [id],
-            |row| row.get(0),
-        )?;
-        let mut history: serde_json::Value = serde_json::from_str(&raw)?;
-        if state == "canceled" {
-            history["exit_code"] = serde_json::Value::Null;
-            history["canceled_at"] = tx
-                .query_row("SELECT finished FROM jobs WHERE id=?", [id], |row| {
-                    row.get::<_, f64>(0)
-                })?
-                .into();
-        }
-        if let Some(record) = record {
-            let (pin, elapsed, last_reason, measured): (Option<u32>, f64, Option<String>, String) =
-                tx.query_row(
-                    "SELECT pin_cpu,max(0,?2-coalesce(started,?2)),last_wait_reason,measurement
-                     FROM jobs WHERE id=?1",
-                    params![id, record.finished.unwrap_or_else(crate::host::wall_time)],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )?;
-            let measured: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_str(&measured)?;
-            let job_cpus = record
-                .job_cpu_seconds
-                .filter(|_| elapsed > 0.0)
-                .map(|cpu| cpu / elapsed);
-            // SAFETY: sysconf takes only this selector.
-            let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-            let metrics = serde_json::json!({
-                "quiet_diagnostics": null, "pin_cpu": pin, "cpu_max_at_start": null,
-                "last_wait_reason": last_reason, "prelaunch_host_pct": null,
-                "service_throttled_periods": null, "mean_rss_bytes": null, "rss_samples": 0,
-                "peak_rss_bytes": record.peak_rss_bytes, "max_process_rss_bytes": null,
-                "sampled_tree_peak_rss_bytes": null, "run_seconds": elapsed,
-                "admission_seconds": history["wait_seconds"],
-                "opening_host_pct": null, "host_pct": null, "time_under_50_pct": null,
-                "low_queue_known_seconds": 0.0, "low_host_seconds": 0.0,
-                "low_with_slot_queue_seconds": 0.0, "low_with_admission_wait_seconds": 0.0,
-                "low_with_backlog_seconds": 0.0, "backlog_pct_of_low": null,
-                "job_host_cpu_pct": job_cpus.filter(|_| cpus > 0).map(|load| load * 100.0 / cpus as f64),
-                "job_cpu_seconds": record.job_cpu_seconds, "job_cpus": job_cpus,
-                "service_result": record.service_result,
-            });
-            let fields = history.as_object_mut().unwrap();
-            fields.extend(metrics.as_object().unwrap().clone());
-            fields.extend(measured);
-        } else {
-            history["outcome"] = outcome.into();
-        }
-        tx.execute(
-            "INSERT INTO history VALUES (?,?)",
-            params![id, history.to_string()],
-        )?;
+        let history = history_record(&tx, id, state, outcome, code, record)?;
+        tx.execute("INSERT INTO history VALUES (?,?)", params![id, history])?;
     }
     tx.commit()?;
     Ok(())
+}
+
+pub fn requeue(
+    db: &mut Connection,
+    job: &Job,
+    reason: &str,
+    record: &ResultRecord,
+) -> Fallible<()> {
+    let tx = db.transaction()?;
+    let history = history_record(
+        &tx,
+        job.id,
+        &job.state,
+        "disturbed_retry",
+        record.code(),
+        Some(record),
+    )?;
+    tx.execute(
+        "INSERT INTO history_attempts VALUES (?,?,?)",
+        params![job.id, job.attempt, history],
+    )?;
+    tx.execute(
+        "UPDATE jobs SET state='waiting',attempt=attempt+1,queued_at=unixepoch('subsec'),
+            started=NULL,backfill_seconds=NULL,pin_cpu=NULL,disturbed=0,disturbance_reason=NULL,activity_generation=NULL,
+            retry_reason=?,measurement='{}',wait_seconds_by_reason='{}',last_wait_reason=NULL,
+            max_memory_shortfall_gib=0,memory_shortfalls='{}'
+         WHERE id=?",
+        params![reason, job.id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn history_record(
+    db: &Connection,
+    id: i64,
+    state: &str,
+    outcome: &str,
+    code: i32,
+    record: Option<&ResultRecord>,
+) -> Fallible<String> {
+    let (attempt, raw): (u32, String) = db.query_row(
+        "SELECT attempt,json_object('id',id,'command',json(argv),
+            'quiet',json(CASE WHEN quiet THEN 'true' ELSE 'false' END),
+            'memory_gib',memory_gib,'submitted',submitted,'started',started,
+            'attempt',attempt,'disturbed',json(CASE WHEN disturbed THEN 'true' ELSE 'false' END),
+            'wait_seconds',max(0,coalesce(started,finished)-coalesce(queued_at,submitted)),
+            'wait_seconds_by_reason',json(wait_seconds_by_reason),
+            'max_memory_shortfall_gib',json(memory_shortfalls))
+         FROM jobs WHERE id=?",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut history: serde_json::Value = serde_json::from_str(&raw)?;
+    history["token"] = crate::paths::attempt_token(id, attempt).into();
+    history["exit_code"] = code.into();
+    history["outcome"] = outcome.into();
+    if state == "canceled" {
+        history["exit_code"] = serde_json::Value::Null;
+        history["canceled_at"] = db
+            .query_row("SELECT finished FROM jobs WHERE id=?", [id], |row| {
+                row.get::<_, f64>(0)
+            })?
+            .into();
+    }
+    if let Some(record) = record {
+        let (pin, elapsed, last_reason, measured): (Option<u32>, f64, Option<String>, String) = db
+            .query_row(
+                "SELECT pin_cpu,max(0,?2-coalesce(started,?2)),last_wait_reason,measurement
+                 FROM jobs WHERE id=?1",
+                params![id, record.finished.unwrap_or_else(crate::host::wall_time)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+        let measured: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&measured)?;
+        let job_cpus = record
+            .job_cpu_seconds
+            .filter(|_| elapsed > 0.0)
+            .map(|cpu| cpu / elapsed);
+        // SAFETY: sysconf takes only this selector.
+        let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        let metrics = serde_json::json!({
+            "quiet_diagnostics": null, "pin_cpu": pin, "cpu_max_at_start": null,
+            "last_wait_reason": last_reason, "prelaunch_host_pct": null,
+            "service_throttled_periods": null, "mean_rss_bytes": null, "rss_samples": 0,
+            "peak_rss_bytes": record.peak_rss_bytes, "max_process_rss_bytes": null,
+            "sampled_tree_peak_rss_bytes": null, "run_seconds": elapsed,
+            "admission_seconds": history["wait_seconds"],
+            "opening_host_pct": null, "host_pct": null, "time_under_50_pct": null,
+            "low_queue_known_seconds": 0.0, "low_host_seconds": 0.0,
+            "low_with_slot_queue_seconds": 0.0, "low_with_admission_wait_seconds": 0.0,
+            "low_with_backlog_seconds": 0.0, "backlog_pct_of_low": null,
+            "job_host_cpu_pct": job_cpus.filter(|_| cpus > 0).map(|load| load * 100.0 / cpus as f64),
+            "job_cpu_seconds": record.job_cpu_seconds, "job_cpus": job_cpus,
+            "service_result": record.service_result,
+        });
+        let fields = history.as_object_mut().unwrap();
+        fields.extend(metrics.as_object().unwrap().clone());
+        fields.extend(measured);
+    }
+    Ok(history.to_string())
 }
 
 pub fn wait_reason(

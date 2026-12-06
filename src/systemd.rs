@@ -37,6 +37,7 @@ pub(crate) trait Manager {
         auxiliary: Vec<(&str, Properties<'_>)>,
     ) -> zbus::Result<OwnedObjectPath>;
     fn stop_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
+    fn kill_unit(&self, name: &str, whom: &str, signal: i32) -> zbus::Result<()>;
     fn list_units_by_patterns(
         &self,
         states: Vec<&str>,
@@ -137,7 +138,7 @@ pub async fn launch(
     }
     tokio::time::timeout(Duration::from_secs(30), async {
         let path = manager
-            .start_transient_unit(&paths.unit(job.id), "fail", props, vec![])
+            .start_transient_unit(&paths.unit(job.id, job.attempt), "fail", props, vec![])
             .await?;
         while let Some(signal) = signals.next().await {
             let args = signal.args()?;

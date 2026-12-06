@@ -3,7 +3,12 @@ use std::{
     fs, io,
     os::{
         fd::{FromRawFd, OwnedFd},
-        unix::{ffi::OsStringExt, fs::symlink, net::UnixStream, process::ExitStatusExt},
+        unix::{
+            ffi::OsStringExt,
+            fs::{PermissionsExt, symlink},
+            net::UnixStream,
+            process::ExitStatusExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -241,6 +246,151 @@ fn running_job_survives_daemon_restart() {
     );
     fs::write(release, "").unwrap();
     assert_eq!(instance.wait(&id).status.code(), Some(7));
+}
+
+#[test]
+fn gpu_jobs_serialize_across_restart_and_unrelated_jobs_can_pass() {
+    let mut instance = Instance::new();
+    instance.start();
+    let release = instance.root.join("release-gpu");
+    let gpu = |script: &str| {
+        success(instance.hr(&["--exclusive", "gpu", "--", "/bin/sh", "-c", script]))
+            .trim()
+            .to_owned()
+    };
+    let script = format!(
+        "while ! test -e '{}'; do sleep .05; done",
+        release.display()
+    );
+    let first = gpu(&script);
+    instance.running(&first);
+    let second = gpu("exit 0");
+    let reason = format!("job #{first} holds \"gpu\"");
+    eventually(|| instance.field(&second, "wait_reason").as_deref() == Some(&reason));
+
+    instance.stop();
+    instance.start();
+    instance.running(&first);
+    let unrelated = instance.submit("exit 0");
+    success(instance.wait(&unrelated));
+    let status = success(instance.hr(&["status", &second]));
+    assert!(status.contains(&reason), "{status}");
+    assert!(status.contains("exclusive = [\"gpu\"]"), "{status}");
+    let second_id: i64 = second.parse().unwrap();
+    eventually(|| {
+        let samples: Vec<serde_json::Value> =
+            serde_json::from_str(&success(instance.hr(&["timeline", "--json"]))).unwrap();
+        samples.iter().any(|sample| {
+            sample["next_job"] == second_id
+                && sample["reason_category"] == "exclusive"
+                && sample["reason"] == reason
+        })
+    });
+    assert_eq!(instance.field(&second, "state").as_deref(), Some("waiting"));
+    assert_eq!(instance.field(&first, "state").as_deref(), Some("running"));
+
+    fs::write(release, "").unwrap();
+    success(instance.wait(&first));
+    success(instance.wait(&second));
+    let history: Vec<serde_json::Value> =
+        serde_json::from_str(&success(instance.hr(&["history", "--json"]))).unwrap();
+    let second_record = history
+        .iter()
+        .find(|record| record["id"] == second_id)
+        .unwrap();
+    assert!(
+        second_record["wait_seconds_by_reason"]["exclusive"]
+            .as_f64()
+            .unwrap()
+            > 0.
+    );
+    assert_eq!(second_record["last_wait_reason"], reason);
+}
+
+#[test]
+fn worktree_exclusivity_serializes_subdirectories_and_allows_linked_worktrees() {
+    let mut instance = Instance::new();
+    let main = instance.root.join("checkout");
+    let linked = instance.root.join("linked checkout");
+    fs::create_dir(&main).unwrap();
+    let git = |args: &[&str]| {
+        success(
+            Command::new("git")
+                .current_dir(&main)
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+    };
+    git(&["init", "--quiet"]);
+    git(&[
+        "-c",
+        "user.name=Headroom Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "Initial commit",
+    ]);
+    git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        linked.to_str().unwrap(),
+    ]);
+    let nested = main.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(
+        instance.root.join("config/heavy.toml"),
+        "[[command]]\nmatch = ['sh', '-c']\nexclusive = 'worktree'\n",
+    )
+    .unwrap();
+    let matched = success(
+        instance
+            .command()
+            .current_dir(&nested)
+            .args(["match", "--", "sh", "-c", "exit 0"])
+            .output()
+            .unwrap(),
+    );
+    let main_key = format!("worktree:{}", main.display());
+    assert!(
+        matched.contains(&format!("exclusive = [{main_key:?}]")),
+        "{matched}"
+    );
+
+    instance.start();
+    let submit = |cwd: &Path, script: &str| {
+        success(
+            instance
+                .command()
+                .current_dir(cwd)
+                .args(["--exclusive=worktree", "--", "/bin/sh", "-c", script])
+                .output()
+                .unwrap(),
+        )
+        .trim()
+        .to_owned()
+    };
+    let first = submit(&main, "while ! test -e release; do sleep .05; done");
+    instance.running(&first);
+    let second = submit(&nested, "exit 0");
+    let other = submit(&linked, "while ! test -e release; do sleep .05; done");
+    instance.running(&other);
+    let reason = format!("job #{first} holds {main_key:?}");
+    eventually(|| instance.field(&second, "wait_reason").as_deref() == Some(&reason));
+
+    fs::write(main.join("release"), "").unwrap();
+    success(instance.wait(&first));
+    success(instance.wait(&second));
+    assert_eq!(instance.field(&other, "state").as_deref(), Some("running"));
+    fs::write(linked.join("release"), "").unwrap();
+    success(instance.wait(&other));
 }
 
 #[test]
@@ -657,10 +807,114 @@ fn restart_stops_job_whose_caller_died_with_daemon_down() {
 }
 
 #[test]
-fn quiet_run_reports_activity_disturbance() {
+fn disturbed_quiet_run_stops_and_restarts_ahead_of_the_queue() {
+    let mut instance = Instance::new();
+    fs::write(
+        instance.root.join("config/heavy.toml"),
+        r#"
+[[command]]
+match = ["sh", "-c"]
+quiet = true
+pin_cpu = "auto"
+exclusive = "gpu"
+"#,
+    )
+    .unwrap();
+    instance.start();
+    let marker = instance.root.join("first-attempt");
+    let release = instance.root.join("release");
+    let mut caller = instance
+        .command()
+        .args([
+            "_shim",
+            "sh",
+            "-c",
+            &format!(
+                "if ! test -e '{marker}'; then echo first; touch '{marker}'; exec sleep 45; fi; \
+                 while ! test -e '{release}'; do sleep .05; done; printf '%s\n' \"$HRTEST_SECRET\"",
+                marker = marker.display(),
+                release = release.display(),
+            ),
+        ])
+        .env("HRTEST_SECRET", "retry-test-private-value")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    instance.running("1");
+    eventually(|| marker.exists());
+    let pin = instance.field("1", "pin_cpu").unwrap();
+    let later = instance.submit("exit 7");
+    success(instance.hr(&["hold"]));
+    eventually(|| {
+        instance.field("1", "state").as_deref() == Some("waiting")
+            && instance.field("1", "attempt").as_deref() == Some("2")
+    });
+    eventually(|| {
+        !systemctl(&["is-active", "--quiet", &instance.unit("1")])
+            .unwrap()
+            .status
+            .success()
+    });
+    assert!(caller.try_wait().unwrap().is_none());
+    assert_eq!(instance.field("1", "pin_cpu"), None);
+    let private_payload = instance.root.join("run/env/1.retry");
+    assert_eq!(
+        fs::metadata(&private_payload).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let status = success(instance.hr(&["status", "1"]));
+    assert!(status.contains("attempt 2 after a manual hold"), "{status}");
+    assert!(status.contains("manually held"), "{status}");
+
+    success(instance.hr(&["resume"]));
+    instance.running("1");
+    assert_eq!(instance.field(&later, "state").as_deref(), Some("waiting"));
+    assert_eq!(
+        instance.field("1", "pin_cpu").as_deref(),
+        Some(pin.as_str())
+    );
+    let props = success(systemctl(&["show", &instance.unit("1-attempt-2")]).unwrap());
+    assert!(props.contains(&format!("CPUAffinity={pin}\n")));
+    assert!(!props.contains("retry-test-private-value"));
+    fs::write(release, "").unwrap();
+    let output = caller.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"first\nretry-test-private-value\n");
+    assert_eq!(
+        output.stderr,
+        b"headroom: timing disturbed by a manual hold; rerunning when the machine is quiet (attempt 2 of 5)\n"
+    );
+    assert_eq!(instance.wait(&later).status.code(), Some(7));
+    assert!(!private_payload.exists());
+
+    let history: Vec<serde_json::Value> =
+        serde_json::from_str(&success(instance.hr(&["history", "--quiet", "--json"]))).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["id"], 1);
+    assert_eq!(history[0]["attempt"], 1);
+    assert_eq!(history[0]["token"], "1");
+    assert_eq!(history[0]["exit_code"], 137);
+    assert_eq!(history[0]["outcome"], "disturbed_retry");
+    assert_eq!(history[0]["disturbed"], true);
+    assert_eq!(
+        history[0]["quiet_diagnostics"]["disturbance_reasons"],
+        serde_json::json!(["hold"])
+    );
+    assert_eq!(history[1]["id"], 1);
+    assert_eq!(history[1]["attempt"], 2);
+    assert_eq!(history[1]["token"], "1-attempt-2");
+    assert_eq!(history[1]["exit_code"], 0);
+    assert_eq!(history[1]["disturbed"], false);
+    let display = success(instance.hr(&["history", "--quiet"]));
+    assert!(display.contains("Discarded") && display.contains("[#1 attempt 2]"));
+}
+
+#[test]
+fn quiet_retry_cap_returns_75() {
     let mut instance = Instance::new();
     instance.start();
-    let release = instance.root.join("release");
+    let marker = instance.root.join("attempts");
     let caller = instance
         .command()
         .args([
@@ -669,23 +923,188 @@ fn quiet_run_reports_activity_disturbance() {
             "--",
             "/bin/sh",
             "-c",
-            &format!(
-                "while ! test -e '{}'; do sleep .05; done",
-                release.display()
-            ),
+            &format!("echo run >> '{}'; exec sleep 45", marker.display()),
         ])
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    instance.running("1");
-    success(instance.hr(&["hold"]));
-    fs::write(release, "").unwrap();
+
+    for attempt in 1..=5 {
+        eventually(|| {
+            fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                == attempt
+        });
+        instance.running("1");
+        success(instance.hr(&["hold"]));
+        if attempt < 5 {
+            eventually(|| instance.field("1", "state").as_deref() == Some("waiting"));
+            success(instance.hr(&["resume"]));
+        }
+    }
+    eventually(|| instance.field("1", "exit_code").as_deref() == Some("75"));
     let output = caller.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(75));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.lines().count(), 5);
+    assert!(stderr.contains("(attempt 5 of 5)"));
+    assert!(stderr.ends_with(
+        "headroom: timing disturbed by a manual hold; no quiet result after 5 attempts\n"
+    ));
+    assert!(!instance.root.join("run/env/1.retry").exists());
+}
+
+#[test]
+fn final_disturbance_check_requeues_a_successful_detached_attempt() {
+    let mut instance = Instance::new();
+    let settings = instance.root.join("config/config.toml");
+    let config = fs::read_to_string(&settings).unwrap();
+    fs::write(&settings, format!("{config}quiet_max_attempts = 2\n")).unwrap();
+    instance.start();
+    let release = instance.root.join("release");
+    let id = success(instance.hr(&[
+        "--quiet",
+        "--",
+        "/bin/sh",
+        "-c",
+        &format!(
+            "while ! test -e '{}'; do sleep .05; done; echo ran",
+            release.display()
+        ),
+    ]));
+    let id = id.trim();
+    instance.running(id);
+    instance.stop();
+    success(instance.hr(&["hold"]));
+    fs::write(release, "").unwrap();
+    eventually(|| {
+        instance
+            .root
+            .join(format!("state/results/{id}.json"))
+            .exists()
+    });
+    instance.start();
+    eventually(|| instance.field(id, "state").as_deref() == Some("waiting"));
+    assert_eq!(instance.field(id, "attempt").as_deref(), Some("2"));
+    success(instance.hr(&["resume"]));
+    success(instance.wait(id));
     assert_eq!(
-        output.stderr,
-        b"Headroom: foreground activity during timing; sample disturbed.\n"
+        success(instance.hr(&["log", id])),
+        "ran\nheadroom: timing disturbed by a manual hold; rerunning when the machine is quiet (attempt 2 of 2)\nran\n"
     );
+    let history: Vec<serde_json::Value> =
+        serde_json::from_str(&success(instance.hr(&["history", "--quiet", "--json"]))).unwrap();
+    assert_eq!(history[0]["outcome"], "disturbed_retry");
+    assert_eq!(history[0]["exit_code"], 0);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn crash_after_requeue_does_not_reingest_the_previous_attempt() {
+    let mut instance = Instance::new();
+    instance.start_with_fault(Some("after-requeue"));
+    let marker = instance.root.join("first-attempt");
+    let id = success(instance.hr(&[
+        "--quiet",
+        "--",
+        "/bin/sh",
+        "-c",
+        &format!(
+            "if ! test -e '{0}'; then touch '{0}'; exec sleep 45; fi; echo done",
+            marker.display(),
+        ),
+    ]));
+    let id = id.trim();
+    instance.running(id);
+    eventually(|| marker.exists());
+    success(instance.hr(&["hold"]));
+    let mut daemon = instance.daemon.take().unwrap();
+    eventually(|| daemon.try_wait().unwrap().is_some());
+    assert_eq!(daemon.wait().unwrap().signal(), Some(libc::SIGKILL));
+    let result = instance.root.join(format!("state/results/{id}.json"));
+    assert!(result.exists());
+
+    instance.start();
+    eventually(|| !result.exists());
+    assert_eq!(instance.field(id, "state").as_deref(), Some("waiting"));
+    assert_eq!(instance.field(id, "attempt").as_deref(), Some("2"));
+    success(instance.hr(&["resume"]));
+    success(instance.wait(id));
+    let history: Vec<serde_json::Value> =
+        serde_json::from_str(&success(instance.hr(&["history", "--json"]))).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1]["exit_code"], 0);
+}
+
+#[test]
+fn hold_does_not_interrupt_a_running_non_quiet_job() {
+    let mut instance = Instance::new();
+    instance.start();
+    let release = instance.root.join("release");
+    let id = instance.submit(&format!(
+        "while ! test -e '{}'; do sleep .05; done; echo done",
+        release.display(),
+    ));
+    instance.running(&id);
+    success(instance.hr(&["hold"]));
+    fs::write(release, "").unwrap();
+    success(instance.wait(&id));
+    assert_eq!(instance.field(&id, "attempt").as_deref(), Some("1"));
+    assert_eq!(success(instance.hr(&["log", &id])), "done\n");
+}
+
+#[test]
+fn failing_quiet_run_is_not_retried() {
+    let mut instance = Instance::new();
+    instance.start();
+    let release = instance.root.join("release");
+    let id = success(instance.hr(&[
+        "--quiet",
+        "--",
+        "/bin/sh",
+        "-c",
+        &format!(
+            "while ! test -e '{}'; do sleep .05; done; exit 7",
+            release.display()
+        ),
+    ]));
+    let id = id.trim();
+    instance.running(id);
+    instance.stop();
+    fs::write(release, "").unwrap();
+    eventually(|| {
+        instance
+            .root
+            .join(format!("state/results/{id}.json"))
+            .exists()
+    });
+    success(instance.hr(&["hold"]));
+    instance.start();
+    assert_eq!(instance.wait(id).status.code(), Some(7));
+    assert_eq!(instance.field(id, "attempt").as_deref(), Some("1"));
+    assert!(!instance.root.join(format!("run/env/{id}.retry")).exists());
+}
+
+#[test]
+fn disappeared_blocking_caller_cancels_a_requeued_quiet_job() {
+    let mut instance = Instance::new();
+    instance.start();
+    let mut caller = instance
+        .command()
+        .args(["run", "--quiet", "--", "/bin/sleep", "45"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    instance.running("1");
+    success(instance.hr(&["hold"]));
+    eventually(|| instance.field("1", "state").as_deref() == Some("waiting"));
+    caller.kill().unwrap();
+    caller.wait().unwrap();
+    assert_eq!(instance.wait("1").status.code(), Some(125));
+    assert_eq!(instance.field("1", "state").as_deref(), Some("canceled"));
+    assert!(!instance.root.join("run/env/1.retry").exists());
 }
 
 #[test]
@@ -703,6 +1122,7 @@ match = ["sh", "-c"]
 when_env = { HRTEST_SHIM = "selected" }
 memory = 0.125
 pin_cpu = "auto"
+exclusive = ["gpu", "cache"]
 "#,
     )
     .unwrap();
@@ -734,6 +1154,10 @@ pin_cpu = "auto"
         .unwrap();
     instance.running("1");
     assert_eq!(instance.field("1", "memory_gib").as_deref(), Some("0.125"));
+    assert_eq!(
+        instance.field("1", "exclusive_resources").as_deref(),
+        Some(r#"["cache","gpu"]"#)
+    );
     let cpu = instance.field("1", "pin_cpu").unwrap();
     let properties = success(systemctl(&["show", &instance.unit("1")]).unwrap());
     assert!(properties.contains(&format!("CPUAffinity={cpu}\n")));

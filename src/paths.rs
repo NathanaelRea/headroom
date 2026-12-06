@@ -83,6 +83,14 @@ pub(crate) struct Paths {
     pub slice: String,
 }
 
+pub fn attempt_token(id: i64, attempt: u32) -> String {
+    if attempt == 1 {
+        id.to_string()
+    } else {
+        format!("{id}-attempt-{attempt}")
+    }
+}
+
 impl Paths {
     pub fn load() -> io::Result<Self> {
         let instance = env::var("HEADROOM_INSTANCE").unwrap_or_default();
@@ -123,8 +131,8 @@ impl Paths {
     pub fn database(&self) -> PathBuf {
         self.state.join("scheduler.sqlite3")
     }
-    pub fn unit(&self, id: i64) -> String {
-        format!("{}{id}.service", self.prefix)
+    pub fn unit(&self, id: i64, attempt: u32) -> String {
+        format!("{}{}.service", self.prefix, attempt_token(id, attempt))
     }
 }
 
