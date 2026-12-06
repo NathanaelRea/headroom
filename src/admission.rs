@@ -411,9 +411,24 @@ impl OutsideUsage {
 pub struct QuietWindow {
     generation: String,
     samples: VecDeque<(f64, Arc<CpuSample>)>,
+    retry: Option<RetryWindow>,
+}
+
+#[derive(Clone, Debug)]
+struct RetryWindow {
+    cpu_limit: f64,
+    queued_at: f64,
 }
 
 impl QuietWindow {
+    pub fn for_retry(mut self, cpu_limit: f64, queued_at: f64) -> Self {
+        self.retry = Some(RetryWindow {
+            cpu_limit,
+            queued_at,
+        });
+        self
+    }
+
     pub fn observe(
         &mut self,
         now: f64,
@@ -425,6 +440,13 @@ impl QuietWindow {
         if blocked || self.generation != generation {
             self.samples.clear();
             generation.clone_into(&mut self.generation);
+        }
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| blocked || now < retry.queued_at)
+        {
+            return;
         }
         if self.samples.back().is_none_or(|(last, _)| *last != now) {
             self.samples.push_back((now, Arc::new(sample.clone())));
@@ -440,7 +462,10 @@ impl QuietWindow {
             && now - began >= cfg.quiet_seconds
         {
             let (total, busiest) = cpu_load(first, last);
-            return (total > cfg.quiet_idle_cpus || busiest > cfg.quiet_core_busy_percent).then(||
+            let limit = self.retry.as_ref().map_or(cfg.quiet_idle_cpus, |retry| {
+                retry.cpu_limit.min(cfg.quiet_idle_cpus)
+            });
+            return (total > limit || busiest > cfg.quiet_core_busy_percent).then(||
                 WaitReason::new(
                     format!("waiting for quiet CPU (outside load {total:.1} CPUs, busiest core {busiest:.0}%)"),
                     "quiet_cpu_busy", None,
@@ -1056,6 +1081,38 @@ mod tests {
             window.reason(&cfg).unwrap().message,
             "waiting for quiet CPU window"
         );
+    }
+
+    #[test]
+    fn retry_waits_for_fresh_samples_below_the_disturbance_threshold() {
+        let cfg = Config {
+            quiet_seconds: 2.,
+            quiet_idle_cpus: 1.5,
+            quiet_core_busy_percent: 100.,
+            ..Config::default()
+        };
+        let mut window = QuietWindow::default().for_retry(0.5, 0.5);
+        for (time, busy, blocked, reason) in [
+            (0., 0, false, Some("waiting for quiet CPU window")),
+            (1., 100, true, Some("waiting for quiet CPU window")),
+            (2., 200, false, Some("waiting for quiet CPU window")),
+            (3., 300, false, Some("waiting for quiet CPU window")),
+            (4., 400, false, Some("quiet_cpu_busy")),
+            (5., 450, false, Some("quiet_cpu_busy")),
+            (6., 500, false, None),
+        ] {
+            window.observe(
+                time,
+                &sample(time as u64 * 100, &[busy]),
+                "",
+                blocked,
+                cfg.quiet_seconds,
+            );
+            assert_eq!(
+                window.reason(&cfg).as_ref().map(|r| r.category.as_str()),
+                reason
+            );
+        }
     }
 
     #[test]

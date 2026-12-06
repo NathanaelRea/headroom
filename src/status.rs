@@ -123,6 +123,8 @@ pub struct StatusRow {
     pub exclusive: Vec<String>,
     pub pin_cpu: Option<u32>,
     pub reason: String,
+    pub attempt: u32,
+    pub retry_reason: Option<String>,
     pub error_message: Option<String>,
     pub argv: Vec<String>,
     pub label: String,
@@ -467,6 +469,16 @@ pub fn render_status(
         {
             note.push_str(&format!(" #{}", earlier.id));
         }
+        if row.state == State::Waiting
+            && let Some(reason) = &row.retry_reason
+        {
+            let retry = format!("attempt {} after {reason}", row.attempt);
+            note = if note.is_empty() {
+                retry
+            } else {
+                format!("{retry}; {note}")
+            };
+        }
         if id.is_some() {
             writeln!(out, "{prefix}{command}")?;
             writeln!(
@@ -578,12 +590,12 @@ pub fn render_live_frame(
 pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
     let db = db::read_only(paths)?;
     // The admission migration added both wait_category and error_message.
-    let (has_category, has_exclusive, has_memory_source): (bool, bool, bool) = db.query_row(
+    let (has_category, has_exclusive, has_memory_source, has_attempts): (bool, bool, bool, bool) = db.query_row(
         "SELECT coalesce(max(name='wait_category'),0),coalesce(max(name='exclusive_resources'),0),
-                coalesce(max(name='memory_sample_runs'),0)
+                coalesce(max(name='memory_sample_runs'),0),coalesce(max(name='attempt'),0)
          FROM pragma_table_info('jobs')",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     let admission_columns = if has_category {
         "wait_category,error_message"
@@ -600,10 +612,15 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
     } else {
         "NULL"
     };
+    let (queued_column, attempt_columns) = if has_attempts {
+        ("coalesce(queued_at,submitted)", "attempt,retry_reason")
+    } else {
+        ("submitted", "1,NULL")
+    };
     let mut query = db.prepare(&format!(
         "SELECT id,state,exit_code,service_result,memory_gib,quiet,pin_cpu,wait_reason,
-                argv,label,cwd,blocking,submitted,started,finished,{admission_columns},
-                {exclusive_column},{memory_source_column} FROM jobs"
+                argv,label,cwd,blocking,{queued_column},started,finished,{admission_columns},
+                {exclusive_column},{memory_source_column},{attempt_columns} FROM jobs"
     ))?;
     let root = Path::new("/sys/fs/cgroup");
     let uid = rustix::process::getuid().as_raw();
@@ -630,8 +647,9 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
             _ => State::Waiting,
         };
         let id = row.get(0)?;
+        let attempt = row.get(19)?;
         let used_bytes = (state == State::Executing)
-            .then(|| host::cgroup_used(&batch.join(paths.unit(id))).ok())
+            .then(|| host::cgroup_used(&batch.join(paths.unit(id, attempt))).ok())
             .flatten();
         jobs.push(StatusRow {
             id,
@@ -646,6 +664,8 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
             exclusive: serde_json::from_str(&row.get::<_, String>(17)?)?,
             pin_cpu: row.get(6)?,
             reason: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            attempt,
+            retry_reason: row.get(20)?,
             error_message: row.get(16)?,
             argv: serde_json::from_str(&row.get::<_, String>(8)?)?,
             label: row.get(9)?,
@@ -902,7 +922,10 @@ pub fn render_history(
             )
         };
         let code = row.get("exit_code").value();
-        let (result, color) = if row.get("started").value().is_null() {
+        let discarded = row.get("outcome").value().as_str() == Some("disturbed_retry");
+        let (result, color) = if discarded {
+            ("Discarded".into(), "33")
+        } else if row.get("started").value().is_null() {
             ("Canceled".into(), "33")
         } else if code.as_i64() == Some(0) {
             ("OK".into(), "32")
@@ -939,6 +962,14 @@ pub fn render_history(
             ),
             _ => String::new(),
         };
+        if let Some(attempt) = row
+            .get("attempt")
+            .value()
+            .as_i64()
+            .filter(|&n| n > 1 || discarded)
+        {
+            command = format!("[#{} attempt {attempt}] {command}", row.get("id").value());
+        }
         if !details && let Some(width) = display.width {
             command = clip(
                 &command,
@@ -1101,6 +1132,8 @@ mod tests {
                 String::new()
             },
             error_message: None,
+            attempt: 1,
+            retry_reason: None,
             argv: argv.iter().map(|arg| (*arg).into()).collect(),
             cwd: "/tmp".into(),
             label: "fixture".into(),
@@ -1165,6 +1198,8 @@ mod tests {
             pin_cpu: None,
             reason: "waiting for an earlier quiet benchmark".into(),
             error_message: None,
+            attempt: 1,
+            retry_reason: None,
             argv: vec!["cmd".into()],
             label: "fixture".into(),
             cwd: "/tmp".into(),

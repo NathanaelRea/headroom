@@ -23,6 +23,7 @@ use crate::{
     status::{self, HistoryFormat},
     suggest, timeline, user_work,
 };
+use rusqlite::OptionalExtension;
 use std::{
     env, fs, io,
     os::{
@@ -147,7 +148,9 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
         ["foreground", "--", program, rest @ ..] => {
             let mut command = Command::new(program);
             command.args(rest);
-            let status = control::foreground(&paths.control, command)?;
+            let status = control::foreground(&paths.control, command, || {
+                let _ = exec::poke(&paths.socket());
+            })?;
             return Ok(status
                 .code()
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
@@ -224,11 +227,18 @@ fn manage(paths: &Paths, action: &str, options: &[&str]) -> Fallible<i32> {
         }
         _ => {
             let db = db::read_only(paths)?;
-            let job = db::job(&db, numeric_id)?.ok_or_else(|| format!("unknown job {id}"))?;
-            if job.blocking {
+            let (blocking, log_path): (bool, String) = db
+                .query_row(
+                    "SELECT blocking,log_path FROM jobs WHERE id=?",
+                    [numeric_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| format!("unknown job {id}"))?;
+            if blocking {
                 println!("Output went to the caller.");
             } else {
-                io::copy(&mut fs::File::open(job.log_path)?, &mut io::stdout().lock())?;
+                io::copy(&mut fs::File::open(log_path)?, &mut io::stdout().lock())?;
             }
             Ok(0)
         }
@@ -316,8 +326,13 @@ fn wait(paths: &Paths, id: &str, timeout: Option<Duration>) -> Fallible<i32> {
                     )
                 }) =>
         {
-            if let Some(job) = db::job(&db::read_only(paths)?, numeric_id)? {
-                let state = match job.state.as_str() {
+            let state: Option<String> = db::read_only(paths)?
+                .query_row("SELECT state FROM jobs WHERE id=?", [numeric_id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if let Some(state) = state {
+                let state = match state.as_str() {
                     "waiting" | "launching" => "queued",
                     state => state,
                 };

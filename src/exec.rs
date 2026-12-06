@@ -157,7 +157,7 @@ pub fn record(id: i64, runtime: &Path, state: &Path) -> Fallible<()> {
     Ok(())
 }
 
-fn poke(path: &Path) -> io::Result<()> {
+pub fn poke(path: &Path) -> io::Result<()> {
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     let fd = net::socket_with(
         AddressFamily::UNIX,

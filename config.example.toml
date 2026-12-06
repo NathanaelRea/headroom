@@ -28,8 +28,10 @@ memory_some_avg10_limit = 5
 quiet_seconds = 10
 quiet_idle_cpus = 1.5
 quiet_core_busy_percent = 50
-# During a timing sample, flag outside activity above this many CPUs on average.
+# During a timing sample, retry if outside activity averages above this many CPUs.
 quiet_external_cpus = 1.5
+# Maximum attempts per quiet job, including its initial run.
+quiet_max_attempts = 5
 
 # Extra variables to forward from the submitting shell for explicit submissions (exact names,
 # or a prefix ending in *). Those jobs always get HOME, PATH, LANG, LC_*, virtualenv and similar

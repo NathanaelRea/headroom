@@ -42,6 +42,7 @@ pub struct Config {
     pub quiet_idle_cpus: f64,
     pub quiet_core_busy_percent: f64,
     pub quiet_external_cpus: f64,
+    pub quiet_max_attempts: u32,
     pub max_parallel: Option<f64>,
     pub memory_high_factor: Option<f64>,
     pub forward_env: Vec<String>,
@@ -65,6 +66,7 @@ impl Default for Config {
             quiet_idle_cpus: 1.5,
             quiet_core_busy_percent: 50.0,
             quiet_external_cpus: 1.5,
+            quiet_max_attempts: 5,
             max_parallel: None,
             memory_high_factor: None,
             forward_env: Vec::new(),
@@ -130,6 +132,13 @@ pub fn config(directory: &Path) -> io::Result<Config> {
     }
     if let Some(value) = raw.remove("outside_cpu_tolerance") {
         cfg.outside_cpu_tolerance = nonnegative(&value)?;
+    }
+    if let Some(value) = raw.remove("quiet_max_attempts") {
+        cfg.quiet_max_attempts = value
+            .as_integer()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| invalid("quiet_max_attempts must be a positive integer"))?;
     }
     for (key, fraction) in [
         (

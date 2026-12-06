@@ -144,10 +144,11 @@ pub fn hold_reason(dir: &Path) -> io::Result<&'static str> {
 }
 
 /// Run an owned command with the shared lock inherited by its child.
-pub fn foreground(dir: &Path, mut cmd: Command) -> io::Result<ExitStatus> {
+pub fn foreground(dir: &Path, mut cmd: Command, notify: impl FnOnce()) -> io::Result<ExitStatus> {
     let lock = open_lock(dir)?;
     flock(&lock, libc::LOCK_SH)?;
     activity(dir, ActivityKind::Foreground)?;
+    notify();
     let fd = lock.as_raw_fd();
     // SAFETY: the callback runs only async-signal-safe fcntl in the child.
     // The descriptor stays live until status returns, and the command cannot be reused.
@@ -178,7 +179,7 @@ mod tests {
             ])
             .current_dir(&dir);
         assert_eq!(hold_reason(&dir).unwrap(), "");
-        assert!(foreground(&dir, command).unwrap().success());
+        assert!(foreground(&dir, command, || {}).unwrap().success());
         let mark = activity_mark(&dir, ActivityKind::Foreground).unwrap();
         assert_eq!(generation(&dir).unwrap(), mark);
         assert_eq!(mark.len(), 32);
