@@ -8,7 +8,6 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 const GIB: f64 = (1_u64 << 30) as f64;
-const OUTSIDE_MEMORY_WINDOW_SECONDS: f64 = 300.;
 const CPU_HYSTERESIS: f64 = 0.5;
 
 #[derive(Clone, Debug)]
@@ -410,18 +409,23 @@ impl OutsideUsage {
         host: &HostSnapshot,
         batch_usec: Option<u64>,
         tolerance: f64,
-        window_seconds: f64,
+        cpu_window_seconds: f64,
+        memory_window_seconds: f64,
     ) {
         // MemAvailable already includes most reclaimable file cache.
         let outside_memory = host
             .mem_total_bytes
             .saturating_sub(host.mem_available_bytes)
             .saturating_sub(host.batch_non_file_bytes);
-        self.memory.push_back((now, outside_memory));
+        if memory_window_seconds == 0. {
+            self.memory.clear();
+        } else {
+            self.memory.push_back((now, outside_memory));
+        }
         while self
             .memory
             .front()
-            .is_some_and(|(then, _)| now - then > OUTSIDE_MEMORY_WINDOW_SECONDS)
+            .is_some_and(|(then, _)| now - then > memory_window_seconds)
         {
             self.memory.pop_front();
         }
@@ -461,7 +465,7 @@ impl OutsideUsage {
         let (host_busy, _) = cpu_load(&cpus, &host.cpus);
         let outside = (host_busy - batch_delta as f64 / (elapsed * 1e6)).max(0.);
         self.raw_cpus = Some(outside);
-        let weight = -(-elapsed / window_seconds).exp_m1();
+        let weight = -(-elapsed / cpu_window_seconds).exp_m1();
         let resources = &mut self.resources;
         resources.smoothed_cpus += weight * (outside - resources.smoothed_cpus);
         let excess = (resources.smoothed_cpus - tolerance).max(0.);
@@ -472,7 +476,7 @@ impl OutsideUsage {
         }
         if resources.reserved_cpus == 0. {
             // Require sustained load before engaging even if a burst moves the average.
-            if self.above_tolerance_seconds >= window_seconds / 4. && excess > 0. {
+            if self.above_tolerance_seconds >= cpu_window_seconds / 4. && excess > 0. {
                 resources.reserved_cpus = excess;
             }
         } else if outside <= tolerance && excess <= CPU_HYSTERESIS {
@@ -1043,7 +1047,15 @@ mod tests {
             cpus: sample(seconds * 100, ticks),
             ..HostSnapshot::default()
         };
-        usage.observe(seconds as f64, &host, Some(batch_usec), 1.5, 20.);
+        let memory_window = config::Config::default().outside_memory_window_seconds;
+        usage.observe(
+            seconds as f64,
+            &host,
+            Some(batch_usec),
+            1.5,
+            20.,
+            memory_window,
+        );
     }
 
     #[test]
@@ -1177,6 +1189,7 @@ mod tests {
 
     #[test]
     fn adaptive_memory_reserve_uses_the_recent_outside_peak_and_floor() {
+        let memory_window = config::Config::default().outside_memory_window_seconds;
         let mut usage = OutsideUsage::default();
         let mut host = HostSnapshot {
             mem_total_bytes: 32 << 30,
@@ -1185,10 +1198,10 @@ mod tests {
             batch_non_file_bytes: 3 << 30,
             ..HostSnapshot::default()
         };
-        usage.observe(0., &host, None, 1.5, 20.);
+        usage.observe(0., &host, None, 1.5, 20., memory_window);
         assert_eq!(usage.resources.memory_growth, 0);
         host.mem_available_bytes = 20 << 30;
-        usage.observe(300., &host, None, 1.5, 20.);
+        usage.observe(300., &host, None, 1.5, 20., memory_window);
         assert_eq!(usage.resources.memory_growth, 5 << 30);
         let mut config = Config::default();
         let required = |config: &Config, growth| {
@@ -1207,13 +1220,38 @@ mod tests {
                 .shortfall_gib,
             Some(2.)
         );
-        usage.observe(302., &host, None, 1.5, 20.);
+        usage.observe(302., &host, None, 1.5, 20., memory_window);
         assert_eq!(usage.resources.memory_growth, 0);
         assert!(required(&Config::default(), usage.resources.memory_growth).is_none());
     }
 
     #[test]
+    fn outside_memory_window_expires_peaks_earlier_or_disables_growth() {
+        let default_window = config::Config::default().outside_memory_window_seconds;
+        for (window, initial_growth, later_growth) in
+            [(default_window, 5, 5), (10., 5, 0), (0., 0, 0)]
+        {
+            let mut usage = OutsideUsage::default();
+            let mut host = HostSnapshot {
+                mem_total_bytes: 32 << 30,
+                mem_available_bytes: 15 << 30,
+                ..HostSnapshot::default()
+            };
+            usage.observe(0., &host, None, 1.5, 20., window);
+            host.mem_available_bytes = 20 << 30;
+            // A second sample at the same timestamp must still have zero growth
+            // when the lookback is disabled.
+            usage.observe(0., &host, None, 1.5, 20., window);
+            assert_eq!(usage.resources.memory_growth, initial_growth << 30);
+            usage.observe(11., &host, None, 1.5, 20., window);
+            assert_eq!(usage.resources.memory_growth, later_growth << 30);
+            assert_eq!(usage.resources.memory_bytes, 12 << 30);
+        }
+    }
+
+    #[test]
     fn large_batch_file_cache_does_not_hide_outside_memory_growth() {
+        let memory_window = config::Config::default().outside_memory_window_seconds;
         let mut usage = OutsideUsage::default();
         let mut host = HostSnapshot {
             mem_total_bytes: 32 << 30,
@@ -1224,11 +1262,11 @@ mod tests {
             batch_non_file_bytes: 3 << 30,
             ..HostSnapshot::default()
         };
-        usage.observe(0., &host, None, 1.5, 20.);
+        usage.observe(0., &host, None, 1.5, 20., memory_window);
         host.mem_available_bytes = 20 << 30;
-        usage.observe(10., &host, None, 1.5, 20.);
+        usage.observe(10., &host, None, 1.5, 20., memory_window);
         host.mem_available_bytes = 25 << 30;
-        usage.observe(20., &host, None, 1.5, 20.);
+        usage.observe(20., &host, None, 1.5, 20., memory_window);
 
         assert_eq!(usage.resources.memory_growth, 5 << 30);
         let reason = legacy_memory_reason(
@@ -1666,8 +1704,9 @@ mod tests {
             ..HostSnapshot::default()
         };
         let reservation = Reservation::new(&config::Config::default(), 16, host.mem_total_bytes);
+        let memory_window = config::Config::default().outside_memory_window_seconds;
         let mut usage = OutsideUsage::default();
-        usage.observe(0., &host, None, 1.5, 20.);
+        usage.observe(0., &host, None, 1.5, 20., memory_window);
         let check = |host: &HostSnapshot, usage: &OutsideUsage, need| {
             legacy_memory_reason(
                 &cfg,
@@ -1686,18 +1725,18 @@ mod tests {
             Some(reservation.reason(Some(1.)))
         );
         host.mem_available_bytes -= 4 << 30;
-        usage.observe(1., &host, None, 1.5, 20.);
+        usage.observe(1., &host, None, 1.5, 20., memory_window);
         assert_eq!(check(&host, &usage, 9.), None);
         assert_eq!(
             check(&host, &usage, 10.),
             Some(reservation.reason(Some(1.)))
         );
         host.mem_available_bytes = 10 << 30;
-        usage.observe(2., &host, None, 1.5, 20.);
+        usage.observe(2., &host, None, 1.5, 20., memory_window);
         assert_eq!(check(&host, &usage, 7.), None);
         assert_eq!(check(&host, &usage, 8.).unwrap().category, "host_memory");
         host.mem_available_bytes = 24 << 30;
-        usage.observe(3., &host, None, 1.5, 20.);
+        usage.observe(3., &host, None, 1.5, 20., memory_window);
         // The adaptive reserve is still applied in addition to the user budget.
         assert_eq!(check(&host, &usage, 1.), Some(reservation.reason(Some(5.))));
     }

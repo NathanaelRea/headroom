@@ -1447,6 +1447,7 @@ impl Daemon<'_> {
                 batch_usec,
                 tolerance,
                 self.config.outside_cpu_window_seconds,
+                self.config.outside_memory_window_seconds,
             );
         }
         let sample = user_work::OutsideSample {

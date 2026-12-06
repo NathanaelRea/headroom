@@ -28,6 +28,7 @@ pub const BASE_ENV: &[&str] = &[
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub desktop_reserve_floor_gib: f64,
+    pub outside_memory_window_seconds: f64,
     pub outside_cpu_tolerance: f64,
     pub outside_cpu_window_seconds: f64,
     pub user_reserve_cpu_fraction: f64,
@@ -54,6 +55,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             desktop_reserve_floor_gib: 1.0,
+            outside_memory_window_seconds: 300.0,
             outside_cpu_tolerance: 1.5,
             outside_cpu_window_seconds: 20.0,
             user_reserve_cpu_fraction: 0.5,
@@ -143,6 +145,11 @@ pub fn config(directory: &Path) -> io::Result<Config> {
     let legacy_floor = raw.remove("desktop_reserve_gib");
     if let Some(value) = raw.remove("desktop_reserve_floor_gib").or(legacy_floor) {
         cfg.desktop_reserve_floor_gib = nonnegative(&value)?;
+    }
+    if let Some(value) = raw.remove("outside_memory_window_seconds") {
+        cfg.outside_memory_window_seconds = nonnegative(&value).map_err(|_| {
+            invalid("outside_memory_window_seconds must be a nonnegative finite number")
+        })?;
     }
     if let Some(value) = raw.remove("outside_cpu_tolerance") {
         cfg.outside_cpu_tolerance = nonnegative(&value)?;
@@ -881,6 +888,30 @@ mod tests {
         assert_eq!(cfg.user_handoff_memory_bytes(), 5 << 29);
         fs::write(&path, "user_reserve_cpu_fraction = 1.01\n").unwrap();
         assert!(config(&tmp.0).is_err());
+    }
+
+    #[test]
+    fn outside_memory_window_config_defaults_and_validates() {
+        let tmp = Temp::new();
+        let path = tmp.0.join("config.toml");
+        fs::write(&path, "").unwrap();
+        assert_eq!(config(&tmp.0).unwrap().outside_memory_window_seconds, 300.0);
+        for (value, expected) in [("0", 0.0), ("12.5", 12.5)] {
+            fs::write(&path, format!("outside_memory_window_seconds = {value}")).unwrap();
+            assert_eq!(
+                config(&tmp.0).unwrap().outside_memory_window_seconds,
+                expected
+            );
+        }
+        for value in ["-1", "nan", "inf", "-inf", "[]"] {
+            fs::write(&path, format!("outside_memory_window_seconds = {value}")).unwrap();
+            let error = config(&tmp.0).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                "outside_memory_window_seconds must be a nonnegative finite number"
+            );
+        }
     }
 
     #[test]

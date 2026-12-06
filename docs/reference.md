@@ -111,13 +111,14 @@ Poll status with the returned ID across command timeouts. `wait` returns the job
 
 The scheduler samples host CPU activity and subtracts CPU time charged to the batch slice over the same interval. It smooths the result and subtracts sustained use above the tolerance from the CPUs available to the batch. The admission limit rounds down to whole jobs. Brief bursts leave capacity alone. The quota adjusts as smoothed load changes and returns to its configured value when outside load drops.
 
-Outside RAM use is host used memory minus the batch slice's non-file memory. Admission keeps the larger of the reserve floor or the difference between the last five minutes' outside usage peak and its current value. Host MemAvailable already reflects current outside use.
+Outside RAM use is host used memory minus the batch slice's non-file memory. Admission keeps the larger of the reserve floor or the gap between the recent outside usage peak and current outside usage. The lookback defaults to 300 seconds. Set `outside_memory_window_seconds` to shorten or extend it, or set it to `0` to use the reserve floor alone. Host MemAvailable already reflects current outside use.
 
 | `config.toml` key | Default | Effect |
 |---|---|---|
 | `outside_cpu_tolerance` | 1.5 | Logical CPUs of outside load to tolerate. |
 | `outside_cpu_window_seconds` | 20 | Time constant for the outside CPU moving average. |
 | `desktop_reserve_floor_gib` | 1 | Minimum GiB to keep available for outside work. An existing `desktop_reserve_gib` supplies the floor when the new key is absent. |
+| `outside_memory_window_seconds` | 300 | Lookback for the outside memory peak in seconds. Accepts finite, nonnegative values. Set to `0` to disable the peak adjustment. |
 | `user_reserve_cpu_fraction` | 0.5 | Fraction of the scheduler's logical CPUs reserved before hand-off, from 0 to 1. Admission rounds the remaining CPU slots down. |
 | `user_reserve_memory_fraction` | 0.5 | Fraction of physical RAM reserved before hand-off, from 0 to 1. |
 | `user_handoff_memory_gib` | 1 | Outside RAM growth in GiB that ends a timed reservation. Also the RSS threshold for an already resident tracked PID. |
