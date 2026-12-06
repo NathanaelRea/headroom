@@ -37,6 +37,7 @@ pub struct Config {
     pub suggest_min_rss_gib: f64,
     pub suggest_min_seconds: f64,
     pub default_job_gib: f64,
+    pub concurrent_spikes: usize,
     pub memory_some_avg10_limit: f64,
     pub quiet_seconds: f64,
     pub quiet_idle_cpus: f64,
@@ -60,6 +61,7 @@ impl Default for Config {
             suggest_min_cpus: 0.75,
             suggest_min_rss_gib: 1.0,
             suggest_min_seconds: 10.0,
+            concurrent_spikes: 1,
             default_job_gib: 4.0,
             memory_some_avg10_limit: 5.0,
             quiet_seconds: 10.0,
@@ -132,6 +134,12 @@ pub fn config(directory: &Path) -> io::Result<Config> {
     }
     if let Some(value) = raw.remove("outside_cpu_tolerance") {
         cfg.outside_cpu_tolerance = nonnegative(&value)?;
+    }
+    if let Some(value) = raw.remove("concurrent_spikes") {
+        cfg.concurrent_spikes = value
+            .as_integer()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| invalid("concurrent_spikes must be a nonnegative integer"))?;
     }
     if let Some(value) = raw.remove("quiet_max_attempts") {
         cfg.quiet_max_attempts = value

@@ -17,6 +17,8 @@ suggest_min_rss_gib = 1
 suggest_min_seconds = 10
 # Fallback for commands without a measured memory estimate in heavy.toml.
 default_job_gib = 4
+# Number of overlapping memory spikes to reserve for. Zero reserves each job's full peak.
+concurrent_spikes = 1
 # Defaults to one concurrent job per logical CPU available to the scheduler,
 # before accounting for sustained outside CPU load. Set an explicit job cap here.
 # max_parallel = 8

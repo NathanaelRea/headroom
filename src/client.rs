@@ -537,7 +537,14 @@ fn explain_match(paths: &Paths, options: &[&str]) -> Fallible<i32> {
             if !rule.when_env.is_empty() {
                 println!("  when_env = {:?}", rule.when_env);
             }
-            println!("  memory = {} GiB", memory.gib);
+            if memory.spike_gib > 0. {
+                println!(
+                    "  memory = {:.2} GiB steady + {:.2} GiB spike",
+                    memory.gib, memory.spike_gib
+                );
+            } else {
+                println!("  memory = {} GiB", memory.gib);
+            }
             println!(
                 "  memory source = {}",
                 history_model::memory_source(memory.sample_runs)

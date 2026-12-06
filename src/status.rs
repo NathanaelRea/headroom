@@ -7,6 +7,7 @@ use crate::{
     paths::Paths,
     user_work,
 };
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::{
     io::{self, IsTerminal, Write},
@@ -117,6 +118,7 @@ pub struct StatusRow {
     pub exit_code: Option<i32>,
     pub oom: bool,
     pub memory_gib: f64,
+    pub spike_gib: Option<f64>,
     pub memory_sample_runs: Option<i64>,
     pub used_bytes: Option<u64>,
     pub quiet: bool,
@@ -378,7 +380,11 @@ pub fn render_status(
                 }
                 State::Finished => ("Done".into(), "39"),
             };
-            let request = general(row.memory_gib);
+            let mut request = general(row.memory_gib);
+            if let Some(spike) = row.spike_gib.filter(|&spike| spike > 0.) {
+                request.push('+');
+                request.push_str(&general(spike));
+            }
             let (memory, meter) = match row.used_bytes.filter(|_| row.state == State::Executing) {
                 Some(used) => (
                     format!("{:.1}/{request}", used as f64 / GIB),
@@ -518,10 +524,17 @@ pub fn render_status(
             if let Some(width) = width {
                 if note.chars().count() > width
                     && let Some((available, needed)) = note.split_once(" GiB available; ")
-                    && let Some(needed) =
-                        needed.strip_suffix(" GiB needed including desktop reserve")
+                    && let Some(needed) = needed.split_once(" GiB needed including desktop reserve")
                 {
-                    note = format!("{available}/{needed} GiB avail/need");
+                    let (needed, suffix) = needed;
+                    note = if let Some(spike) = suffix
+                        .strip_prefix(" and ")
+                        .and_then(|s| s.strip_suffix(" GiB spike buffer"))
+                    {
+                        format!("{available}/{needed} GiB (+{spike} spike)")
+                    } else {
+                        format!("{available}/{needed} GiB avail/need")
+                    };
                 }
                 if !note.is_empty() && note.chars().count() + 3 >= width {
                     command.clear();
@@ -590,12 +603,27 @@ pub fn render_live_frame(
 pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
     let db = db::read_only(paths)?;
     // The admission migration added both wait_category and error_message.
-    let (has_category, has_exclusive, has_memory_source, has_attempts): (bool, bool, bool, bool) = db.query_row(
+    let (has_category, has_exclusive, has_memory_source, has_attempts, has_spike): (
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) = db.query_row(
         "SELECT coalesce(max(name='wait_category'),0),coalesce(max(name='exclusive_resources'),0),
-                coalesce(max(name='memory_sample_runs'),0),coalesce(max(name='attempt'),0)
+                coalesce(max(name='memory_sample_runs'),0),coalesce(max(name='attempt'),0),
+                coalesce(max(name='spike_gib'),0)
          FROM pragma_table_info('jobs')",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
     )?;
     let admission_columns = if has_category {
         "wait_category,error_message"
@@ -617,10 +645,11 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
     } else {
         ("submitted", "1,NULL")
     };
+    let spike_column = if has_spike { "spike_gib" } else { "NULL" };
     let mut query = db.prepare(&format!(
         "SELECT id,state,exit_code,service_result,memory_gib,quiet,pin_cpu,wait_reason,
                 argv,label,cwd,blocking,{queued_column},started,finished,{admission_columns},
-                {exclusive_column},{memory_source_column},{attempt_columns} FROM jobs"
+                {exclusive_column},{memory_source_column},{attempt_columns},{spike_column} FROM jobs"
     ))?;
     let root = Path::new("/sys/fs/cgroup");
     let uid = rustix::process::getuid().as_raw();
@@ -659,6 +688,7 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
             oom: row.get::<_, Option<String>>(3)?.as_deref() == Some("oom-kill")
                 || row.get::<_, String>(1)? == "oom",
             memory_gib: row.get(4)?,
+            spike_gib: row.get(21)?,
             memory_sample_runs: row.get(18)?,
             quiet: row.get(5)?,
             exclusive: serde_json::from_str(&row.get::<_, String>(17)?)?,
@@ -1152,14 +1182,23 @@ fn profile_run_json(run: &db::ProfileRun, summary: &crate::profile::Summary) -> 
 
 pub fn show_rule_profiles(paths: &Paths, selector: &str, json: bool) -> Fallible<()> {
     let mut runs = Vec::new();
+    let mut learned = None;
     if paths.database().try_exists()? {
         let db = db::read_only(paths)?;
         let rule = match selector.parse::<i64>() {
-            Ok(id) => db::job(&db, id)?.and_then(|job| job.rule_id),
+            Ok(id) => db
+                .query_row("SELECT rule_id FROM jobs WHERE id=?", [id], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .optional()?
+                .flatten(),
             Err(_) => Some(selector.to_owned()),
         };
         if let Some(rule) = rule {
             runs = db::finished_profiles(&db, None, Some(&rule))?;
+            if !json {
+                learned = crate::history_model::learned_memory(&db, &rule)?;
+            }
         }
     }
     let mut out = io::stdout().lock();
@@ -1169,7 +1208,21 @@ pub fn show_rule_profiles(paths: &Paths, selector: &str, json: bool) -> Fallible
             .map(|run| profile_run_json(run, &run.profile.summary(run.runtime)))
             .collect();
         writeln!(out, "{}", Value::Array(values))?;
-    } else if runs.is_empty() {
+        return Ok(());
+    }
+    if let Some(memory) = learned {
+        let shape = match memory.plateau {
+            Some(true) => "plateau",
+            Some(false) => "brief peak",
+            None => "insufficient complete profiles",
+        };
+        writeln!(
+            out,
+            "Learned reservation {:.2} GiB steady + {:.2} GiB spike ({shape})",
+            memory.gib, memory.spike_gib
+        )?;
+    }
+    if runs.is_empty() {
         writeln!(out, "No recorded resource profiles for rule {selector}.")?;
     } else {
         writeln!(
@@ -1285,13 +1338,15 @@ mod tests {
 
     #[test]
     fn status_compacts_admission_reasons_on_narrow_terminals() {
-        let reason = "4.5 GiB available; 6.7 GiB needed including desktop reserve";
+        let reason =
+            "4.5 GiB available; 6.7 GiB needed including desktop reserve and 3.0 GiB spike buffer";
         let make_row = |id, state, argv: &[&str]| StatusRow {
             id,
             state,
             exit_code: (id == 3).then_some(1),
             oom: false,
             memory_gib: 4.0,
+            spike_gib: (id == 1).then_some(3.),
             memory_sample_runs: None,
             used_bytes: (id == 1).then_some(2 << 30),
             quiet: id == 2,
@@ -1343,11 +1398,12 @@ mod tests {
                 .filter(|line| line.starts_with('#'))
                 .collect();
             assert!(jobs[0].starts_with("#1") && jobs[0].contains("Executing"));
+            assert!(jobs[0].contains("2.0/4+3"));
             assert!(jobs[1].starts_with("#2") && jobs[1].contains("Waiting"));
             assert!(jobs[2].starts_with("#3") && jobs[2].contains("Failed (1)"));
             assert!(jobs[2].contains(r"first\nsecond"));
             if width == 80 {
-                assert!(jobs[1].contains("4.5/6.7 GiB avail/need"));
+                assert!(jobs[1].contains("4.5/6.7 GiB (+3.0 spike)"));
             } else {
                 assert!(jobs[1].contains(reason) && jobs[1].contains("bench 'two words'"));
             }
@@ -1362,6 +1418,7 @@ mod tests {
             exit_code: Some(0),
             oom: id == 6,
             memory_gib: 4.0,
+            spike_gib: None,
             memory_sample_runs: None,
             used_bytes: None,
             quiet: id == 8,

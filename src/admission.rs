@@ -13,6 +13,7 @@ const CPU_HYSTERESIS: f64 = 0.5;
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub concurrent_spikes: usize,
     pub desktop_reserve_floor_gib: f64,
     pub memory_some_avg10_limit: f64,
     pub quiet_seconds: f64,
@@ -25,6 +26,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             desktop_reserve_floor_gib: 1.,
+            concurrent_spikes: 1,
             memory_some_avg10_limit: 5.,
             quiet_seconds: 10.,
             quiet_idle_cpus: 1.5,
@@ -80,6 +82,8 @@ pub enum PinRequest {
 pub struct RunningJob<'a> {
     pub id: i64,
     pub memory_gib: f64,
+    pub spike_gib: f64,
+    pub used_bytes: u64,
     pub quiet: bool,
     pub pin_cpu: Option<usize>,
     pub exclusive: &'a [String],
@@ -93,6 +97,7 @@ pub struct RunningJob<'a> {
 pub struct WaitingJob<'a> {
     pub id: i64,
     pub memory_gib: f64,
+    pub spike_gib: f64,
     pub quiet: bool,
     pub pin_cpu: Option<PinRequest>,
     pub quiet_window: QuietWindow,
@@ -187,15 +192,68 @@ fn gib_text(value: f64) -> String {
     if precision == 0 { fixed } else { trim(fixed) }
 }
 
-pub fn memory_reason(
+struct MemoryRequest {
+    candidate_gib: f64,
+    candidate_peak_gib: f64,
+    unspent_gib: f64,
+    spike_buffer_gib: f64,
+}
+
+fn memory_request(
     cfg: &Config,
     host: &HostSnapshot,
-    need: f64,
+    job: &WaitingJob<'_>,
+    running: &[RunningJob<'_>],
+) -> MemoryRequest {
+    let candidate_peak_gib = job.memory_gib + job.spike_gib;
+    if cfg.concurrent_spikes == 0 {
+        let committed = running
+            .iter()
+            .map(|job| job.memory_gib + job.spike_gib)
+            .sum();
+        return MemoryRequest {
+            candidate_gib: candidate_peak_gib,
+            candidate_peak_gib,
+            unspent_gib: legacy_unspent(host, committed),
+            spike_buffer_gib: 0.,
+        };
+    }
+    let mut spikes = vec![job.spike_gib];
+    let mut unspent_gib = 0.;
+    for job in running {
+        let used = job.used_bytes as f64 / GIB;
+        if used <= job.memory_gib {
+            unspent_gib += job.memory_gib - used;
+            spikes.push(job.spike_gib);
+        }
+    }
+    spikes.sort_unstable_by(|a, b| b.total_cmp(a));
+    MemoryRequest {
+        candidate_gib: job.memory_gib,
+        candidate_peak_gib,
+        unspent_gib,
+        spike_buffer_gib: spikes.into_iter().take(cfg.concurrent_spikes).sum(),
+    }
+}
+
+fn legacy_unspent(host: &HostSnapshot, committed_gib: f64) -> f64 {
+    (committed_gib - host.batch_used_bytes as f64 / GIB).max(0.)
+}
+
+fn memory_reason(
+    cfg: &Config,
+    host: &HostSnapshot,
+    request: MemoryRequest,
     outside_growth_bytes: u64,
     user: Option<(Reservation, u64)>,
-    committed_gib: f64,
 ) -> Result<Option<WaitReason>, String> {
+    let need = request.candidate_gib + request.spike_buffer_gib;
     let need_bytes = need * GIB;
+    let spike_note = if request.spike_buffer_gib > 0. {
+        format!(" and {:.1} GiB spike buffer", request.spike_buffer_gib)
+    } else {
+        String::new()
+    };
     let limits = || {
         host.cgroups.iter().flat_map(|group| {
             [
@@ -207,35 +265,45 @@ pub fn memory_reason(
         })
     };
     for (group, name, limit) in limits() {
-        if limit <= need_bytes {
+        if limit <= request.candidate_peak_gib * GIB {
             return Err(format!(
                 "{} GiB request cannot fit under {}/{name}",
-                gib_text(need),
+                gib_text(request.candidate_peak_gib),
                 group.name
             ));
         }
     }
-    let unspent = (committed_gib * GIB - host.batch_used_bytes as f64).max(0.);
     let available = host.mem_available_bytes as f64 / GIB;
     let reserve = cfg
         .desktop_reserve_floor_gib
         .max(outside_growth_bytes as f64 / GIB);
-    let required = need + reserve + unspent / GIB;
+    let required = need + reserve + request.unspent_gib;
     if available < required {
         return Ok(Some(WaitReason::new(
             format!(
-                "{available:.1} GiB available; {required:.1} GiB needed including desktop reserve"
+                "{available:.1} GiB available; {required:.1} GiB needed including desktop reserve{spike_note}"
             ),
             "host_memory",
             Some(required - available),
         )));
     }
     for (group, name, limit) in limits() {
-        let current = group.used_bytes as f64 + unspent;
+        let current = group.used_bytes as f64 + request.unspent_gib * GIB;
         if limit - current < need_bytes {
             let category = format!("{}/{name}", group.name);
             return Ok(Some(WaitReason::new(
-                format!("waiting for {} GiB under {category}", gib_text(need)),
+                format!(
+                    "waiting for {} GiB under {category}{}",
+                    gib_text(need),
+                    if request.spike_buffer_gib > 0. {
+                        format!(
+                            " including {:.1} GiB spike buffer",
+                            request.spike_buffer_gib
+                        )
+                    } else {
+                        String::new()
+                    }
+                ),
                 &category,
                 Some((need_bytes + current - limit) / GIB),
             )));
@@ -536,10 +604,9 @@ fn evaluate(
         memory_reason(
             input.config,
             input.host,
-            job.memory_gib,
+            memory_request(input.config, input.host, job, running),
             input.outside.memory_growth,
             input.reservation.map(|r| (r, input.outside.memory_bytes)),
-            running.iter().map(|job| job.memory_gib).sum(),
         )
     };
     let gate = early_gate();
@@ -722,6 +789,8 @@ pub fn admit(input: &AdmissionInput<'_>, waiting: &[WaitingJob<'_>]) -> Vec<JobD
                 running.push(RunningJob {
                     id: job.id,
                     memory_gib: job.memory_gib,
+                    spike_gib: job.spike_gib,
+                    used_bytes: 0,
                     quiet: job.quiet,
                     pin_cpu,
                     exclusive: job.exclusive,
@@ -765,6 +834,29 @@ pub fn extra_slot(input: &AdmissionInput<'_>, waiting: &[WaitingJob<'_>]) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legacy_memory_reason(
+        cfg: &Config,
+        host: &HostSnapshot,
+        need: f64,
+        outside_growth_bytes: u64,
+        user: Option<(Reservation, u64)>,
+        committed_gib: f64,
+    ) -> Result<Option<WaitReason>, String> {
+        memory_reason(
+            cfg,
+            host,
+            MemoryRequest {
+                candidate_gib: need,
+                candidate_peak_gib: need,
+                unspent_gib: legacy_unspent(host, committed_gib),
+                spike_buffer_gib: 0.,
+            },
+            outside_growth_bytes,
+            user,
+        )
+    }
+
     use crate::host::CgroupMemory;
 
     fn sample(total: u64, busy: &[u64]) -> CpuSample {
@@ -775,10 +867,86 @@ mod tests {
     }
 
     #[test]
+    fn memory_admission_shares_the_largest_spikes() {
+        let mut host = HostSnapshot {
+            mem_available_bytes: 14 << 30,
+            batch_used_bytes: 8 << 30,
+            cgroups: vec![CgroupMemory {
+                name: "batch".into(),
+                used_bytes: 8 << 30,
+                memory_max: Some(21 << 30),
+                memory_high: Some(21 << 30),
+            }],
+            ..HostSnapshot::default()
+        };
+        let mut running = [1, 2].map(|id| RunningJob {
+            id,
+            memory_gib: 6.,
+            spike_gib: if id == 1 { 3. } else { 2. },
+            used_bytes: 4 << 30,
+            quiet: false,
+            pin_cpu: None,
+            exclusive: &[],
+            remaining_seconds: None,
+            backfilled: false,
+        });
+        let job = WaitingJob {
+            id: 3,
+            memory_gib: 6.,
+            spike_gib: 1.,
+            quiet: false,
+            pin_cpu: None,
+            quiet_window: QuietWindow::default(),
+            exclusive: &[],
+            awaiting_caller: false,
+            runtime_seconds: None,
+        };
+        let check = |k, host: &HostSnapshot, running: &[RunningJob<'_>]| {
+            let cfg = Config {
+                concurrent_spikes: k,
+                ..Config::default()
+            };
+            let request = memory_request(&cfg, host, &job, running);
+            memory_reason(&cfg, host, request, 0, None).unwrap()
+        };
+        assert_eq!(check(1, &host, &running), None);
+        assert_eq!(
+            check(0, &host, &running),
+            legacy_memory_reason(&Config::default(), &host, 7., 0, None, 17.).unwrap()
+        );
+        assert_eq!(check(0, &host, &running).unwrap().shortfall_gib, Some(3.));
+        let reason = check(2, &host, &running).unwrap();
+        assert_eq!(reason.shortfall_gib, Some(2.));
+        assert!(reason.message.contains("5.0 GiB spike buffer"));
+        host.mem_available_bytes = 17 << 30;
+        let reason = check(2, &host, &running).unwrap();
+        assert_eq!(reason.category, "batch/memory.max");
+        assert_eq!(reason.shortfall_gib, Some(2.));
+        assert!(reason.message.contains("5.0 GiB spike buffer"));
+        host.cgroups[0].memory_max = None;
+        assert_eq!(
+            check(2, &host, &running).unwrap().category,
+            "batch/memory.high"
+        );
+
+        running[0].used_bytes = 9 << 30;
+        host.mem_available_bytes = 12 << 30;
+        host.batch_used_bytes = 13 << 30;
+        host.cgroups[0].used_bytes = 13 << 30;
+        host.cgroups[0].memory_high = Some(24 << 30);
+        assert_eq!(check(1, &host, &running), None);
+        assert_eq!(check(2, &host, &running), None);
+        host.mem_available_bytes = 11 << 30;
+        assert_eq!(check(2, &host, &running).unwrap().shortfall_gib, Some(1.));
+    }
+
+    #[test]
     fn quiet_benchmarks_run_alone_and_drain_the_queue() {
         let mut running = vec![RunningJob {
             id: 1,
             memory_gib: 4.,
+            spike_gib: 0.,
+            used_bytes: 0,
             quiet: false,
             pin_cpu: None,
             exclusive: &[],
@@ -814,8 +982,8 @@ mod tests {
             batch_used_bytes: 1 << 30,
             ..HostSnapshot::default()
         };
-        assert_eq!(memory_reason(&cfg, &host, 4., 0, None, 4.), Ok(None));
-        let reason = memory_reason(&cfg, &host, 4., 0, None, 8.)
+        assert_eq!(legacy_memory_reason(&cfg, &host, 4., 0, None, 4.), Ok(None));
+        let reason = legacy_memory_reason(&cfg, &host, 4., 0, None, 8.)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -838,7 +1006,7 @@ mod tests {
             }],
             ..HostSnapshot::default()
         };
-        let reason = memory_reason(&cfg, &host, 3., 0, None, 0.)
+        let reason = legacy_memory_reason(&cfg, &host, 3., 0, None, 0.)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -848,13 +1016,13 @@ mod tests {
         assert_eq!(reason.category, "batch.slice/memory.high");
         assert_eq!(reason.shortfall_gib, Some(1.));
         assert_eq!(
-            memory_reason(&cfg, &host, 8., 0, None, 0.).unwrap_err(),
+            legacy_memory_reason(&cfg, &host, 8., 0, None, 0.).unwrap_err(),
             "8 GiB request cannot fit under batch.slice/memory.max"
         );
         host.cgroups.clear();
         host.memory_some_avg10 = cfg.memory_some_avg10_limit;
         assert_eq!(
-            memory_reason(&cfg, &host, 3., 0, None, 0.)
+            legacy_memory_reason(&cfg, &host, 3., 0, None, 0.)
                 .unwrap()
                 .unwrap()
                 .category,
@@ -913,6 +1081,7 @@ mod tests {
             .map(|id| WaitingJob {
                 id,
                 memory_gib: 1.,
+                spike_gib: 0.,
                 quiet: false,
                 pin_cpu: None,
                 quiet_window: QuietWindow::default(),
@@ -940,6 +1109,8 @@ mod tests {
             RunningJob {
                 id: 0,
                 memory_gib: 1.,
+                spike_gib: 0.,
+                used_bytes: 0,
                 quiet: false,
                 pin_cpu: None,
                 exclusive: &[],
@@ -1020,8 +1191,9 @@ mod tests {
         usage.observe(300., &host, None, 1.5, 20.);
         assert_eq!(usage.resources.memory_growth, 5 << 30);
         let mut config = Config::default();
-        let required =
-            |config: &Config, growth| memory_reason(config, &host, 16., growth, None, 0.).unwrap();
+        let required = |config: &Config, growth| {
+            legacy_memory_reason(config, &host, 16., growth, None, 0.).unwrap()
+        };
         assert_eq!(
             required(&config, usage.resources.memory_growth)
                 .unwrap()
@@ -1059,7 +1231,7 @@ mod tests {
         usage.observe(20., &host, None, 1.5, 20.);
 
         assert_eq!(usage.resources.memory_growth, 5 << 30);
-        let reason = memory_reason(
+        let reason = legacy_memory_reason(
             &Config::default(),
             &host,
             22.,
@@ -1217,6 +1389,7 @@ mod tests {
             .map(|id| WaitingJob {
                 id,
                 memory_gib: 4.,
+                spike_gib: 0.,
                 quiet: id == 4,
                 pin_cpu: Some(PinRequest::Auto),
                 quiet_window: QuietWindow::default(),
@@ -1244,6 +1417,8 @@ mod tests {
         let running = |remaining_seconds, backfilled| RunningJob {
             id: 1,
             memory_gib: 1.,
+            spike_gib: 0.,
+            used_bytes: 0,
             quiet: false,
             pin_cpu: None,
             exclusive: &[],
@@ -1272,6 +1447,7 @@ mod tests {
         let job = |id, runtime_seconds| WaitingJob {
             id,
             memory_gib: 1.,
+            spike_gib: 0.,
             quiet: id == 2,
             pin_cpu: None,
             quiet_window: QuietWindow::default(),
@@ -1327,6 +1503,8 @@ mod tests {
         let running = RunningJob {
             id: 1,
             memory_gib: 1.,
+            spike_gib: 0.,
+            used_bytes: 0,
             quiet: false,
             pin_cpu: None,
             exclusive: &gpu,
@@ -1351,6 +1529,7 @@ mod tests {
         let job = |id, exclusive| WaitingJob {
             id,
             memory_gib: 1.,
+            spike_gib: 0.,
             quiet: id == 2,
             pin_cpu: None,
             quiet_window: QuietWindow::default(),
@@ -1418,6 +1597,8 @@ mod tests {
             RunningJob {
                 id: 0,
                 memory_gib: 0.5,
+                spike_gib: 0.,
+                used_bytes: 0,
                 quiet: false,
                 pin_cpu: None,
                 exclusive: &[],
@@ -1443,6 +1624,7 @@ mod tests {
             .map(|id| WaitingJob {
                 id,
                 memory_gib: 1.,
+                spike_gib: 0.,
                 quiet: false,
                 pin_cpu: None,
                 quiet_window: QuietWindow::default(),
@@ -1487,7 +1669,7 @@ mod tests {
         let mut usage = OutsideUsage::default();
         usage.observe(0., &host, None, 1.5, 20.);
         let check = |host: &HostSnapshot, usage: &OutsideUsage, need| {
-            memory_reason(
+            legacy_memory_reason(
                 &cfg,
                 host,
                 need,

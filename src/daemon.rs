@@ -684,7 +684,21 @@ impl Daemon<'_> {
 
     fn sample(&mut self) -> Fallible<()> {
         let proc_root = Path::new("/proc");
-        let (snapshot, ticks) = host::HostSnapshot::read_with_ticks(
+        let jobs = db::active(&self.db)?;
+        // Sample job and host usage together. Use charged memory to avoid crediting
+        // the same shared pages to multiple jobs.
+        let job_non_file_bytes = if self.config.concurrent_spikes == 0 {
+            Default::default()
+        } else {
+            jobs.iter()
+                .filter(|job| job.state == "running")
+                .filter_map(|job| {
+                    let group = self.batch.join(self.paths.unit(job.id, job.attempt));
+                    Some(((job.id, job.attempt), host::cgroup_non_file(&group).ok()?))
+                })
+                .collect()
+        };
+        let (mut snapshot, ticks) = host::HostSnapshot::read_with_ticks(
             proc_root,
             Path::new("/sys/fs/cgroup"),
             &self.batch,
@@ -703,8 +717,9 @@ impl Daemon<'_> {
             .snapshot
             .as_ref()
             .and_then(|(_, before)| percent(before.ticks));
+        snapshot.job_non_file_bytes = job_non_file_bytes;
         self.snapshot = Some((snapshot, reading));
-        for job in db::active(&self.db)? {
+        for job in jobs {
             if job.state != "running" {
                 continue;
             }
@@ -1370,6 +1385,9 @@ impl Daemon<'_> {
         for job in &jobs {
             runtimes.insert(job.id, self.predicted_runtime(job.rule_id.as_deref())?);
         }
+        let Some((snapshot, reading)) = &self.snapshot else {
+            return Ok(());
+        };
         let wall = host::wall_time();
         let running: Vec<_> = jobs
             .iter()
@@ -1378,6 +1396,12 @@ impl Daemon<'_> {
                 id: job.id,
                 quiet: job.quiet,
                 memory_gib: job.memory_gib,
+                spike_gib: job.spike_gib.unwrap_or_default(),
+                used_bytes: snapshot
+                    .job_non_file_bytes
+                    .get(&(job.id, job.attempt))
+                    .copied()
+                    .unwrap_or_default(),
                 pin_cpu: job.pin_cpu.map(|cpu| cpu as usize),
                 exclusive: &job.exclusive,
                 remaining_seconds: job.backfill_seconds.or(runtimes[&job.id]).map(|runtime| {
@@ -1386,9 +1410,6 @@ impl Daemon<'_> {
                 backfilled: job.backfill_seconds.is_some(),
             })
             .collect();
-        let Some((snapshot, reading)) = &self.snapshot else {
-            return Ok(());
-        };
         let now = reading.clock.duration_since(self.started).as_secs_f64();
         let timeline_due = tick
             && self.last_timeline.is_none_or(|then| {
@@ -1462,6 +1483,7 @@ impl Daemon<'_> {
                 id: job.id,
                 quiet: job.quiet,
                 memory_gib: job.memory_gib,
+                spike_gib: job.spike_gib.unwrap_or_default(),
                 pin_cpu: job.pin_request.map(|cpu| {
                     if cpu == u32::MAX {
                         admission::PinRequest::Auto
@@ -1495,6 +1517,7 @@ impl Daemon<'_> {
         }
         let input = admission::AdmissionInput {
             config: &admission::Config {
+                concurrent_spikes: self.config.concurrent_spikes,
                 desktop_reserve_floor_gib: self.config.desktop_reserve_floor_gib,
                 memory_some_avg10_limit: self.config.memory_some_avg10_limit,
                 quiet_seconds: self.config.quiet_seconds,
