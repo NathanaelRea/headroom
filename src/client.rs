@@ -1,6 +1,6 @@
-const HELP: &str = r#"headroom run [--quiet] [--memory GiB] [--env NAME] -- COMMAND [ARGS...]
+const HELP: &str = r#"headroom run [--quiet] [--memory GiB] [--exclusive NAME] [--env NAME] -- COMMAND [ARGS...]
                                    Queue, stream output, and exit with the job's code.
-headroom [--quiet] [--memory GiB] [--env NAME] -- COMMAND [ARGS...]
+headroom [--quiet] [--memory GiB] [--exclusive NAME] [--env NAME] -- COMMAND [ARGS...]
                                    Queue and print the job ID.
 headroom status [--live] [--all | ID] | log ID | wait [--timeout SECONDS] ID | cancel ID
 headroom history [--quiet] [--details | --json]  Show recorded commands and wait reasons.
@@ -318,12 +318,21 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
     let argv = &args[separator + 1..];
     let command = argv.first().ok_or(HELP)?;
     let program = if blocking { "headroom run" } else { "headroom" };
-    let usage = format!("usage: {program} [-h] [--quiet] [--memory MEMORY] [--env ENV]");
-    const FLAGS: &[&str] = &["--help", "--quiet", "--memory", "--env", "--pin-cpu"];
+    let usage =
+        format!("usage: {program} [-h] [--quiet] [--memory MEMORY] [--exclusive NAME] [--env ENV]");
+    const FLAGS: &[&str] = &[
+        "--help",
+        "--quiet",
+        "--memory",
+        "--exclusive",
+        "--env",
+        "--pin-cpu",
+    ];
     let mut options = args[..separator].iter().copied().peekable();
     let mut quiet = false;
     let mut memory = None;
     let mut pin_cpu = None;
+    let mut exclusive = Vec::new();
     let mut unknown = Vec::new();
     let mut names: Vec<String> = config::BASE_ENV.iter().map(|name| (*name).into()).collect();
     while let Some(option) = options.next() {
@@ -333,7 +342,7 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
         match long_option(name, FLAGS) {
             Some("-h" | "--help") if attached.is_none() => {
                 println!(
-                    "{usage}\n\noptions:\n  -h, --help       show this help message and exit\n  --quiet\n  --memory MEMORY\n  --env ENV"
+                    "{usage}\n\noptions:\n  -h, --help       show this help message and exit\n  --quiet\n  --memory MEMORY\n  --exclusive NAME (repeatable)\n  --env ENV"
                 );
                 return Ok(0);
             }
@@ -378,6 +387,12 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
                         }
                     },
                     "--env" => names.push(value.into()),
+                    "--exclusive" => {
+                        if let Err(error) = config::validate_exclusive_name(value) {
+                            return Ok(argument_error(program, &usage, &error.to_string()));
+                        }
+                        exclusive.push(value.into());
+                    }
                     "--pin-cpu" => {
                         pin_cpu = Some(if value == "auto" {
                             u32::MAX
@@ -410,6 +425,7 @@ fn submit(paths: &Paths, args: &[&str], blocking: bool) -> Fallible<i32> {
         quiet,
         pin_cpu,
         blocking,
+        &exclusive,
     )?;
     job.payload.env = config::forwarded(&caller_env(), &names)
         .into_iter()
@@ -449,12 +465,8 @@ fn explain_match(paths: &Paths, options: &[&str]) -> Fallible<i32> {
         }
     };
     let rules = config::heavy_rules(&paths.config)?;
-    match config::classify(
-        argv,
-        &rules,
-        &caller_env(),
-        env::current_dir().ok().as_deref(),
-    ) {
+    let cwd = env::current_dir().ok();
+    match config::classify(argv, &rules, &caller_env(), cwd.as_deref()) {
         config::ShimMatch::Skip(arg) => println!("Skipped by skip list ({arg:?}). Runs directly."),
         config::ShimMatch::Direct => println!("No matching rule. Runs directly."),
         config::ShimMatch::Rule { repo, index, rule } => {
@@ -476,6 +488,13 @@ fn explain_match(paths: &Paths, options: &[&str]) -> Fallible<i32> {
             println!("  memory = {memory} GiB");
             println!("  quiet = {}", rule.quiet);
             println!("  pin_cpu = {pin}");
+            if !rule.exclusive.is_empty() {
+                let cwd = cwd.ok_or("could not determine working directory")?;
+                println!(
+                    "  exclusive = {:?}",
+                    config::exclusive_resources(&rule.exclusive, &cwd)
+                );
+            }
         }
     }
     Ok(0)
@@ -519,7 +538,7 @@ fn shim(paths: &Paths, name: &str, args: &[&str]) -> Fallible<i32> {
         Some(config::PinCpu::Auto) => Some(u32::MAX),
         Some(config::PinCpu::Fixed(cpu)) => Some(u32::try_from(cpu)?),
     };
-    let mut job = submission(&argv, memory, rule.quiet, pin_cpu, true)?;
+    let mut job = submission(&argv, memory, rule.quiet, pin_cpu, true, &rule.exclusive)?;
     job.payload.env = environment.into_iter().collect();
     job.payload.raw_env = env::vars_os()
         .filter(|(key, value)| key.to_str().is_none() || value.to_str().is_none())
@@ -534,6 +553,7 @@ fn submission(
     quiet: bool,
     pin_cpu: Option<u32>,
     blocking: bool,
+    exclusive: &[String],
 ) -> Fallible<Submission> {
     let owner = env::var("CODEX_THREAD_ID")
         .ok()
@@ -544,18 +564,21 @@ fn submission(
                 .filter(|id| !id.is_empty())
         })
         .unwrap_or_else(|| "local".into());
+    let cwd = env::current_dir()?;
+    let exclusive = config::exclusive_resources(exclusive, &cwd);
     Ok(Submission {
         payload: Payload {
             argv: argv.iter().map(|arg| (*arg).into()).collect(),
             env: Default::default(),
             raw_env: Vec::new(),
         },
-        cwd: env::current_dir()?
+        cwd: cwd
             .into_os_string()
             .into_string()
             .map_err(|_| "invalid working directory")?,
         memory_gib,
         quiet,
+        exclusive,
         pin_cpu,
         label: format!(
             "{owner} {}{}",

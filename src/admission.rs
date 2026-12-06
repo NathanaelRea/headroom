@@ -4,7 +4,7 @@ use crate::{
     config,
     host::{CpuSample, CpuTopology, HostSnapshot},
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 const GIB: f64 = (1_u64 << 30) as f64;
@@ -77,19 +77,23 @@ pub enum PinRequest {
 }
 
 #[derive(Clone, Debug)]
-pub struct RunningJob {
+pub struct RunningJob<'a> {
+    pub id: i64,
     pub memory_gib: f64,
     pub quiet: bool,
     pub pin_cpu: Option<usize>,
+    pub exclusive: &'a [String],
 }
 
 #[derive(Clone, Debug)]
-pub struct WaitingJob {
+pub struct WaitingJob<'a> {
     pub id: i64,
     pub memory_gib: f64,
     pub quiet: bool,
     pub pin_cpu: Option<PinRequest>,
     pub quiet_window: QuietWindow,
+    pub exclusive: &'a [String],
+    pub awaiting_caller: bool,
 }
 
 pub struct AdmissionInput<'a> {
@@ -99,7 +103,7 @@ pub struct AdmissionInput<'a> {
     pub hold_reason: &'a str,
     pub reservation: Option<Reservation>,
     pub outside: OutsideResources,
-    pub running: &'a [RunningJob],
+    pub running: &'a [RunningJob<'a>],
     pub allowed_cpus: &'a BTreeSet<usize>,
     pub topology: &'a CpuTopology,
     /// Monotonic seconds, on the same clock as previous ticks.
@@ -145,7 +149,7 @@ pub struct JobDecision {
 
 pub fn order_reason(
     quiet: bool,
-    running: &[RunningJob],
+    running: &[RunningJob<'_>],
     earlier_quiet: bool,
 ) -> Option<&'static str> {
     if running.iter().any(|job| job.quiet) {
@@ -471,17 +475,27 @@ pub fn available_pin(
 
 fn evaluate(
     input: &AdmissionInput<'_>,
-    job: &WaitingJob,
-    running: &[RunningJob],
-    earlier_quiet: bool,
+    job: &WaitingJob<'_>,
+    running: &[RunningJob<'_>],
+    earlier_quiet: Option<i64>,
+    exclusive: Option<WaitReason>,
 ) -> JobDecision {
     let mut quiet_window = job.quiet_window.clone();
     let early_gate = || {
         if !input.hold_reason.is_empty() {
             return Ok(Some(WaitReason::plain(input.hold_reason)));
         }
-        if let Some(reason) = order_reason(job.quiet, running, earlier_quiet) {
-            return Ok(Some(WaitReason::plain(reason)));
+        if exclusive.is_some() {
+            return Ok(exclusive);
+        }
+        if let Some(reason) = order_reason(job.quiet, running, earlier_quiet.is_some()) {
+            let mut wait = WaitReason::plain(reason);
+            if reason == "waiting for an earlier quiet benchmark"
+                && let Some(id) = earlier_quiet
+            {
+                wait.message = format!("{reason} #{id}");
+            }
+            return Ok(Some(wait));
         }
         if let Some(reservation) = input.reservation.filter(|_| job.quiet) {
             return Ok(Some(reservation.reason(None)));
@@ -586,34 +600,94 @@ fn slot_reason(
     })
 }
 
-pub fn admit(input: &AdmissionInput<'_>, waiting: &[WaitingJob]) -> Vec<JobDecision> {
-    let configured = configured_slot_limit(input);
-    let mut running = input.running.to_vec();
-    let mut earlier_quiet = false;
-    waiting
+fn held_resources<'a>(running: &[RunningJob<'a>]) -> HashMap<&'a str, i64> {
+    running
         .iter()
-        .map(|job| {
-            let mut result = evaluate(input, job, &running, earlier_quiet);
-            if let Decision::Launch { pin_cpu } = result.decision {
-                if let Some(reason) = slot_reason(input, running.len(), configured) {
-                    result.decision = Decision::Wait(reason);
-                } else {
-                    running.push(RunningJob {
-                        memory_gib: job.memory_gib,
-                        quiet: job.quiet,
-                        pin_cpu,
-                    });
-                }
-            }
-            earlier_quiet |= job.quiet && matches!(result.decision, Decision::Wait(_));
-            result
-        })
+        .flat_map(|job| job.exclusive.iter().map(|name| (name.as_str(), job.id)))
         .collect()
 }
 
+fn exclusive_reason(
+    resources: &[String],
+    held: &HashMap<&str, i64>,
+    queued: &HashMap<&str, i64>,
+) -> Option<WaitReason> {
+    let find = |owners: &HashMap<&str, i64>| {
+        resources
+            .iter()
+            .find_map(|name| Some((name, *owners.get(name.as_str())?)))
+    };
+    let message = if let Some((name, id)) = find(held) {
+        format!("job #{id} holds {name:?}")
+    } else if let Some((name, id)) = find(queued) {
+        format!("job #{id} is ahead for {name:?}")
+    } else {
+        return None;
+    };
+    Some(WaitReason::new(message, "exclusive", None))
+}
+
+pub fn admit(input: &AdmissionInput<'_>, waiting: &[WaitingJob<'_>]) -> Vec<JobDecision> {
+    let configured = configured_slot_limit(input);
+    let mut running = input.running.to_vec();
+    let mut held = held_resources(&running);
+    let mut queued = HashMap::new();
+    let mut earlier_quiet = None;
+    let mut decisions = Vec::with_capacity(waiting.len());
+    for job in waiting {
+        let exclusive = exclusive_reason(job.exclusive, &held, &queued);
+        // A quiet job only starts draining the queue once its resources are available.
+        let drains_queue = job.quiet && exclusive.is_none();
+        if job.awaiting_caller {
+            if drains_queue {
+                break;
+            }
+            for name in job.exclusive {
+                queued.entry(name.as_str()).or_insert(job.id);
+            }
+            continue;
+        }
+        let mut result = evaluate(input, job, &running, earlier_quiet, exclusive);
+        if matches!(result.decision, Decision::Launch { .. })
+            && let Some(reason) = slot_reason(input, running.len(), configured)
+        {
+            result.decision = Decision::Wait(reason);
+        }
+        match result.decision {
+            Decision::Launch { pin_cpu } => {
+                held.extend(job.exclusive.iter().map(|name| (name.as_str(), job.id)));
+                running.push(RunningJob {
+                    id: job.id,
+                    memory_gib: job.memory_gib,
+                    quiet: job.quiet,
+                    pin_cpu,
+                    exclusive: job.exclusive,
+                });
+            }
+            Decision::Wait(_) => {
+                for name in job.exclusive {
+                    queued.entry(name.as_str()).or_insert(job.id);
+                }
+                if drains_queue {
+                    earlier_quiet.get_or_insert(job.id);
+                }
+            }
+            Decision::Error(_) => {}
+        }
+        decisions.push(result);
+    }
+    decisions
+}
+
 /// Evaluate the first waiting job without the configured job cap or changes to its stored window.
-pub fn extra_slot(input: &AdmissionInput<'_>, waiting: &[WaitingJob]) -> Option<Decision> {
-    let decision = evaluate(input, waiting.first()?, input.running, false).decision;
+pub fn extra_slot(input: &AdmissionInput<'_>, waiting: &[WaitingJob<'_>]) -> Option<Decision> {
+    let job = waiting.first()?;
+    let exclusive = exclusive_reason(
+        job.exclusive,
+        &held_resources(input.running),
+        &HashMap::new(),
+    );
+    let decision = evaluate(input, job, input.running, None, exclusive).decision;
     if matches!(decision, Decision::Launch { .. })
         && let Some(reason) = slot_reason(input, input.running.len(), usize::MAX)
     {
@@ -637,9 +711,11 @@ mod tests {
     #[test]
     fn quiet_benchmarks_run_alone_and_drain_the_queue() {
         let mut running = vec![RunningJob {
+            id: 1,
             memory_gib: 4.,
             quiet: false,
             pin_cpu: None,
+            exclusive: &[],
         }];
         assert_eq!(order_reason(false, &running, false), None);
         assert_eq!(
@@ -772,6 +848,8 @@ mod tests {
                 quiet: false,
                 pin_cpu: None,
                 quiet_window: QuietWindow::default(),
+                exclusive: &[],
+                awaiting_caller: false,
             })
             .collect();
         assert_eq!(slot_limit(&input), 9);
@@ -791,9 +869,11 @@ mod tests {
         );
         let running = vec![
             RunningJob {
+                id: 0,
                 memory_gib: 1.,
                 quiet: false,
-                pin_cpu: None
+                pin_cpu: None,
+                exclusive: &[],
             };
             9
         ];
@@ -1037,6 +1117,8 @@ mod tests {
                 quiet: id == 4,
                 pin_cpu: Some(PinRequest::Auto),
                 quiet_window: QuietWindow::default(),
+                exclusive: &[],
+                awaiting_caller: false,
             })
             .collect();
         let decisions = admit(&input, &waiting);
@@ -1054,6 +1136,87 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_wait_preserves_resource_order_and_delays_the_quiet_barrier() {
+        let gpu = ["gpu".into()];
+        let artifacts = ["artifacts".into()];
+        let both = ["artifacts".into(), "gpu".into()];
+        let running = RunningJob {
+            id: 1,
+            memory_gib: 1.,
+            quiet: false,
+            pin_cpu: None,
+            exclusive: &gpu,
+        };
+        let mut input = AdmissionInput {
+            config: &Config::default(),
+            host: &HostSnapshot {
+                mem_available_bytes: 16 << 30,
+                ..HostSnapshot::default()
+            },
+            hold_reason: "",
+            reservation: None,
+            outside: OutsideResources::default(),
+            running: std::slice::from_ref(&running),
+            allowed_cpus: &BTreeSet::from([0, 1, 2, 3]),
+            topology: &CpuTopology::default(),
+            now: 0.,
+            generation: "",
+        };
+        let job = |id, exclusive| WaitingJob {
+            id,
+            memory_gib: 1.,
+            quiet: id == 2,
+            pin_cpu: None,
+            quiet_window: QuietWindow::default(),
+            exclusive,
+            awaiting_caller: false,
+        };
+        let mut waiting = [job(2, &both), job(3, &artifacts), job(4, &[])];
+        let decisions = admit(&input, &waiting);
+        let gpu_busy = Decision::Wait(WaitReason::new(
+            "job #1 holds \"gpu\"".into(),
+            "exclusive",
+            None,
+        ));
+        let artifacts_queued = Decision::Wait(WaitReason::new(
+            "job #2 is ahead for \"artifacts\"".into(),
+            "exclusive",
+            None,
+        ));
+        assert_eq!(decisions[0].decision, gpu_busy);
+        assert_eq!(extra_slot(&input, &waiting), Some(gpu_busy));
+        assert_eq!(decisions[1].decision, artifacts_queued);
+        assert_eq!(decisions[2].decision, Decision::Launch { pin_cpu: None });
+
+        let unrelated = RunningJob {
+            exclusive: &[],
+            ..running
+        };
+        input.running = std::slice::from_ref(&unrelated);
+        let decisions = admit(&input, &waiting);
+        assert!(matches!(&decisions[0].decision, Decision::Wait(reason)
+            if reason.category == "quiet benchmark waiting for running jobs to finish"));
+        assert_eq!(decisions[1].decision, artifacts_queued);
+        assert!(matches!(&decisions[2].decision, Decision::Wait(reason)
+            if reason.message == "waiting for an earlier quiet benchmark #2"));
+
+        input.running = &[];
+        waiting[0].quiet = false;
+        waiting[0].awaiting_caller = true;
+        let decisions = admit(&input, &waiting);
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].id, 3);
+        assert_eq!(decisions[0].decision, artifacts_queued);
+        assert_eq!(decisions[1].decision, Decision::Launch { pin_cpu: None });
+
+        waiting[0].awaiting_caller = false;
+        let decisions = admit(&input, &waiting);
+        assert_eq!(decisions[0].decision, Decision::Launch { pin_cpu: None });
+        assert!(matches!(&decisions[1].decision, Decision::Wait(reason)
+            if reason.message == "job #2 holds \"artifacts\""));
+    }
+
+    #[test]
     fn half_reservation_fits_cpu_slots_until_they_fill() {
         let cfg = Config::default();
         let host = HostSnapshot {
@@ -1064,9 +1227,11 @@ mod tests {
         let cpus = (0..16).collect();
         let running = vec![
             RunningJob {
+                id: 0,
                 memory_gib: 0.5,
                 quiet: false,
-                pin_cpu: None
+                pin_cpu: None,
+                exclusive: &[],
             };
             7
         ];
@@ -1090,6 +1255,8 @@ mod tests {
                 quiet: false,
                 pin_cpu: None,
                 quiet_window: QuietWindow::default(),
+                exclusive: &[],
+                awaiting_caller: false,
             })
             .collect();
         assert_eq!(slot_limit(&input), 8);

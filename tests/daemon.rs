@@ -244,6 +244,151 @@ fn running_job_survives_daemon_restart() {
 }
 
 #[test]
+fn gpu_jobs_serialize_across_restart_and_unrelated_jobs_can_pass() {
+    let mut instance = Instance::new();
+    instance.start();
+    let release = instance.root.join("release-gpu");
+    let gpu = |script: &str| {
+        success(instance.hr(&["--exclusive", "gpu", "--", "/bin/sh", "-c", script]))
+            .trim()
+            .to_owned()
+    };
+    let script = format!(
+        "while ! test -e '{}'; do sleep .05; done",
+        release.display()
+    );
+    let first = gpu(&script);
+    instance.running(&first);
+    let second = gpu("exit 0");
+    let reason = format!("job #{first} holds \"gpu\"");
+    eventually(|| instance.field(&second, "wait_reason").as_deref() == Some(&reason));
+
+    instance.stop();
+    instance.start();
+    instance.running(&first);
+    let unrelated = instance.submit("exit 0");
+    success(instance.wait(&unrelated));
+    let status = success(instance.hr(&["status", &second]));
+    assert!(status.contains(&reason), "{status}");
+    assert!(status.contains("exclusive = [\"gpu\"]"), "{status}");
+    let second_id: i64 = second.parse().unwrap();
+    eventually(|| {
+        let samples: Vec<serde_json::Value> =
+            serde_json::from_str(&success(instance.hr(&["timeline", "--json"]))).unwrap();
+        samples.iter().any(|sample| {
+            sample["next_job"] == second_id
+                && sample["reason_category"] == "exclusive"
+                && sample["reason"] == reason
+        })
+    });
+    assert_eq!(instance.field(&second, "state").as_deref(), Some("waiting"));
+    assert_eq!(instance.field(&first, "state").as_deref(), Some("running"));
+
+    fs::write(release, "").unwrap();
+    success(instance.wait(&first));
+    success(instance.wait(&second));
+    let history: Vec<serde_json::Value> =
+        serde_json::from_str(&success(instance.hr(&["history", "--json"]))).unwrap();
+    let second_record = history
+        .iter()
+        .find(|record| record["id"] == second_id)
+        .unwrap();
+    assert!(
+        second_record["wait_seconds_by_reason"]["exclusive"]
+            .as_f64()
+            .unwrap()
+            > 0.
+    );
+    assert_eq!(second_record["last_wait_reason"], reason);
+}
+
+#[test]
+fn worktree_exclusivity_serializes_subdirectories_and_allows_linked_worktrees() {
+    let mut instance = Instance::new();
+    let main = instance.root.join("checkout");
+    let linked = instance.root.join("linked checkout");
+    fs::create_dir(&main).unwrap();
+    let git = |args: &[&str]| {
+        success(
+            Command::new("git")
+                .current_dir(&main)
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+    };
+    git(&["init", "--quiet"]);
+    git(&[
+        "-c",
+        "user.name=Headroom Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "Initial commit",
+    ]);
+    git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        linked.to_str().unwrap(),
+    ]);
+    let nested = main.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(
+        instance.root.join("config/heavy.toml"),
+        "[[command]]\nmatch = ['sh', '-c']\nexclusive = 'worktree'\n",
+    )
+    .unwrap();
+    let matched = success(
+        instance
+            .command()
+            .current_dir(&nested)
+            .args(["match", "--", "sh", "-c", "exit 0"])
+            .output()
+            .unwrap(),
+    );
+    let main_key = format!("worktree:{}", main.display());
+    assert!(
+        matched.contains(&format!("exclusive = [{main_key:?}]")),
+        "{matched}"
+    );
+
+    instance.start();
+    let submit = |cwd: &Path, script: &str| {
+        success(
+            instance
+                .command()
+                .current_dir(cwd)
+                .args(["--exclusive=worktree", "--", "/bin/sh", "-c", script])
+                .output()
+                .unwrap(),
+        )
+        .trim()
+        .to_owned()
+    };
+    let first = submit(&main, "while ! test -e release; do sleep .05; done");
+    instance.running(&first);
+    let second = submit(&nested, "exit 0");
+    let other = submit(&linked, "while ! test -e release; do sleep .05; done");
+    instance.running(&other);
+    let reason = format!("job #{first} holds {main_key:?}");
+    eventually(|| instance.field(&second, "wait_reason").as_deref() == Some(&reason));
+
+    fs::write(main.join("release"), "").unwrap();
+    success(instance.wait(&first));
+    success(instance.wait(&second));
+    assert_eq!(instance.field(&other, "state").as_deref(), Some("running"));
+    fs::write(linked.join("release"), "").unwrap();
+    success(instance.wait(&other));
+}
+
+#[test]
 fn replaced_daemon_binary_can_launch_and_record_jobs_until_idle() {
     let mut instance = Instance::new();
     let binary = instance.root.join("hr");
@@ -703,6 +848,7 @@ match = ["sh", "-c"]
 when_env = { HRTEST_SHIM = "selected" }
 memory = 0.125
 pin_cpu = "auto"
+exclusive = ["gpu", "cache"]
 "#,
     )
     .unwrap();
@@ -734,6 +880,10 @@ pin_cpu = "auto"
         .unwrap();
     instance.running("1");
     assert_eq!(instance.field("1", "memory_gib").as_deref(), Some("0.125"));
+    assert_eq!(
+        instance.field("1", "exclusive_resources").as_deref(),
+        Some(r#"["cache","gpu"]"#)
+    );
     let cpu = instance.field("1", "pin_cpu").unwrap();
     let properties = success(systemctl(&["show", &instance.unit("1")]).unwrap());
     assert!(properties.contains(&format!("CPUAffinity={cpu}\n")));

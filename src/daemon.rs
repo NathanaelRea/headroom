@@ -1072,9 +1072,11 @@ impl Daemon<'_> {
             .iter()
             .filter(|job| matches!(job.state.as_str(), "launching" | "running"))
             .map(|job| admission::RunningJob {
+                id: job.id,
                 quiet: job.quiet,
                 memory_gib: job.memory_gib,
                 pin_cpu: job.pin_cpu.map(|cpu| cpu as usize),
+                exclusive: &job.exclusive,
             })
             .collect();
         let Some((snapshot, reading)) = &self.snapshot else {
@@ -1138,37 +1140,31 @@ impl Daemon<'_> {
         let reservation = self.handoff.reserving(&reservations).then(|| {
             admission::Reservation::new(&self.config, self.cpus.len(), snapshot.mem_total_bytes)
         });
-        let make_waiting = |job: &Job, quiet_window| admission::WaitingJob {
-            id: job.id,
-            quiet: job.quiet,
-            memory_gib: job.memory_gib,
-            pin_cpu: job.pin_cpu.map(|cpu| {
-                if cpu == u32::MAX {
-                    admission::PinRequest::Auto
-                } else {
-                    admission::PinRequest::Explicit(cpu as usize)
-                }
-            }),
-            quiet_window,
-        };
-        let mut waiting = Vec::new();
-        let mut rows = HashMap::new();
-        for job in jobs.iter().filter(|job| job.state == "waiting") {
-            if self.unacknowledged.contains_key(&job.id)
-                || (job.blocking && !self.callers.contains_key(&job.id))
-            {
-                // Preserve the position of an unattached quiet job during restart.
-                if job.quiet {
-                    break;
-                }
-                continue;
-            }
-            waiting.push(make_waiting(
-                job,
-                self.quiet_windows.get(&job.id).cloned().unwrap_or_default(),
-            ));
-            rows.insert(job.id, job);
-        }
+        let rows: HashMap<_, _> = jobs
+            .iter()
+            .filter(|job| job.state == "waiting")
+            .map(|job| (job.id, job))
+            .collect();
+        let waiting: Vec<_> = jobs
+            .iter()
+            .filter(|job| job.state == "waiting")
+            .map(|job| admission::WaitingJob {
+                id: job.id,
+                quiet: job.quiet,
+                memory_gib: job.memory_gib,
+                pin_cpu: job.pin_cpu.map(|cpu| {
+                    if cpu == u32::MAX {
+                        admission::PinRequest::Auto
+                    } else {
+                        admission::PinRequest::Explicit(cpu as usize)
+                    }
+                }),
+                quiet_window: self.quiet_windows.get(&job.id).cloned().unwrap_or_default(),
+                exclusive: &job.exclusive,
+                awaiting_caller: self.unacknowledged.contains_key(&job.id)
+                    || (job.blocking && !self.callers.contains_key(&job.id)),
+            })
+            .collect();
         let quota = outside.batch_cpu_limit(self.cpus.len(), reservation);
         if let Err(error) =
             user_work::set_batch_quota(&self.paths.control, &self.batch.join("cpu.max"), quota)
@@ -1209,22 +1205,14 @@ impl Daemon<'_> {
                 )?;
             }
             if !jobs.is_empty() {
-                let mut queue = jobs.iter().filter(|job| job.state == "waiting");
-                let next = queue.next();
-                let depth = queue.count() + usize::from(next.is_some());
+                let next = waiting.first();
                 let executing_tokens: Vec<_> = jobs
                     .iter()
                     .filter(|job| job.state == "running")
                     .map(|job| job.id.to_string())
                     .collect();
-                let candidate = next.map(|job| {
-                    make_waiting(
-                        job,
-                        self.quiet_windows.get(&job.id).cloned().unwrap_or_default(),
-                    )
-                });
                 let (would_admit, reason, reason_category) =
-                    match admission::extra_slot(&input, candidate.as_slice()) {
+                    match admission::extra_slot(&input, &waiting) {
                         Some(Decision::Launch { .. }) => (Some(true), None, None),
                         Some(Decision::Wait(reason)) => {
                             (Some(false), Some(reason.message), Some(reason.category))
@@ -1239,7 +1227,7 @@ impl Daemon<'_> {
                         occupied_slots: running.len(),
                         executing: executing_tokens.len(),
                         executing_tokens,
-                        queue_depth: depth,
+                        queue_depth: waiting.len(),
                         next_job: next.map(|job| job.id),
                         would_admit,
                         reason,
@@ -1253,7 +1241,7 @@ impl Daemon<'_> {
         }
         for result in admission::admit(&input, &waiting) {
             let id = result.id;
-            let job = rows.remove(&id).expect("decision has a waiting row");
+            let job = rows[&id];
             match result.decision {
                 Decision::Wait(reason) => {
                     db::wait_reason(&self.db, id, Some(&reason))?;

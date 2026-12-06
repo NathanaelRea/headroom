@@ -119,6 +119,7 @@ pub struct StatusRow {
     pub memory_gib: f64,
     pub used_bytes: Option<u64>,
     pub quiet: bool,
+    pub exclusive: Vec<String>,
     pub pin_cpu: Option<u32>,
     pub reason: String,
     pub error_message: Option<String>,
@@ -470,6 +471,9 @@ pub fn render_status(
             if !note.is_empty() {
                 writeln!(out, "       {}", styled(&note, color, display.color))?;
             }
+            if !row.exclusive.is_empty() {
+                writeln!(out, "       exclusive = {:?}", row.exclusive)?;
+            }
             let duration = row
                 .started
                 .map(|start| format!(" slot={}s", (row.finished.unwrap_or(*now) - start) as i64))
@@ -568,19 +572,26 @@ pub fn render_live_frame(
 pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
     let db = db::read_only(paths)?;
     // The admission migration added both wait_category and error_message.
-    let has_category: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='wait_category')",
+    let (has_category, has_exclusive): (bool, bool) = db.query_row(
+        "SELECT coalesce(max(name='wait_category'),0),coalesce(max(name='exclusive_resources'),0)
+         FROM pragma_table_info('jobs')",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let admission_columns = if has_category {
         "wait_category,error_message"
     } else {
         "NULL,NULL"
     };
+    let exclusive_column = if has_exclusive {
+        "exclusive_resources"
+    } else {
+        "'[]'"
+    };
     let mut query = db.prepare(&format!(
         "SELECT id,state,exit_code,service_result,memory_gib,quiet,pin_cpu,wait_reason,
-                argv,label,cwd,blocking,submitted,started,finished,{admission_columns} FROM jobs"
+                argv,label,cwd,blocking,submitted,started,finished,{admission_columns},
+                {exclusive_column} FROM jobs"
     ))?;
     let root = Path::new("/sys/fs/cgroup");
     let uid = rustix::process::getuid().as_raw();
@@ -619,6 +630,7 @@ pub fn snapshot(paths: &Paths) -> Fallible<StatusSnapshot> {
                 || row.get::<_, String>(1)? == "oom",
             memory_gib: row.get(4)?,
             quiet: row.get(5)?,
+            exclusive: serde_json::from_str(&row.get::<_, String>(17)?)?,
             pin_cpu: row.get(6)?,
             reason: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
             error_message: row.get(16)?,
@@ -1067,6 +1079,7 @@ mod tests {
             memory_gib: 4.0,
             used_bytes: (id == 1).then_some(2 << 30),
             quiet: id == 2,
+            exclusive: Vec::new(),
             pin_cpu: (id == 1).then_some(4),
             reason: if id == 2 {
                 reason.into()
@@ -1133,6 +1146,7 @@ mod tests {
             memory_gib: 4.0,
             used_bytes: None,
             quiet: id == 8,
+            exclusive: Vec::new(),
             pin_cpu: None,
             reason: "waiting for an earlier quiet benchmark".into(),
             error_message: None,

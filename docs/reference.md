@@ -18,6 +18,8 @@ memory = 6
 
 `unless` is an optional list of shell-style globs. If any glob matches any argument after the program name, Headroom tries the next rule.
 
+Use `exclusive = "gpu"` for a machine-wide resource or `exclusive = ["gpu", "worktree"]` for multiple resources. The special name `worktree` serializes jobs in the same Git checkout, including commands launched from its subdirectories. It uses the Git top-level directory at submission, falling back to the current directory outside a checkout. Linked worktrees have separate resource keys. Resource names are case-sensitive. Headroom reserves the `worktree:` prefix for resolved keys.
+
 Shims run commands directly if any argument is exactly `--help`, `-h`, `--version`, `--list`, or `--dry-run`. Set `skip = [...]` at the top of `heavy.toml` to replace the list. Use `skip = []` to disable it. Explicit submissions always use their submission options.
 
 Put repo-specific rules under `[repo."<key>"]`. Use the normalized Git origin URL or the absolute Git common directory as the key. Both `git@github.com:owner/strut.git` and `https://github.com/owner/strut` use `github.com/owner/strut`. Linked worktrees share the same origin and common directory.
@@ -69,6 +71,7 @@ For Steam, use `"$HOME/.local/bin/hr" user -- %command%` as a title's launch opt
 headroom run -- uv run run_tests.py              # blocks, streams output, returns the exit code
 headroom -- make build   # prints a job ID and returns
 headroom --memory 5 -- make test
+headroom --exclusive gpu -- ./gpu-benchmark
 headroom --quiet --env OMP_NUM_THREADS -- ./my-benchmark
 headroom status
 headroom status 7
@@ -82,6 +85,8 @@ headroom cancel 7
 
 Set the benchmark's thread count through its own flags or environment. The examples assume the named commands are available in the submitting worktree. For timed commands Headroom samples all logical CPUs before launch and checks outside CPU usage during execution. Both thresholds and the quiet window are configurable. Starting a foreground task or setting a manual hold also invalidates an in-flight timing. A disturbed, otherwise successful sample exits 75; check the log before comparing results. Subsecond runs have limited CPU accounting resolution. Run repetitions inside a single submission.
 
+Repeat `--exclusive NAME` to request multiple resources. Both `hr match` and `hr status ID` show the resolved keys.
+
 `hr status` shows host RAM used and available, memory allocated in the batch slice against admitted requests, and each executing job’s process-tree RSS against its request. It lists executing jobs first, then jobs waiting for admission, queued jobs, and recent results. Waiting reasons and failure exit codes appear on the job row. Use `hr status ID` for the full command, waiting reason, owner label, worktree, and run time. Status, history, and timeline use color on interactive terminals and honor `NO_COLOR`.
 
 A failed launch appears as `Failed to start` with the scheduler’s error. If the most recent launch failed, the admission header shows the error for up to five minutes or until a later launch succeeds. Use `hr status ID` to read the full error.
@@ -93,7 +98,8 @@ Poll status with the returned ID across command timeouts. `wait` returns the job
 - `headroom foreground -- COMMAND …` starts any user-selected command immediately and holds queued work until that command exits. For example, `headroom foreground -- blender scene.blend` reserves the workstation while Blender is open. Wrap the process that stays alive for the task. Multiple foreground tasks may overlap. Queued work can resume once all of them exit.
 - `headroom hold` and `headroom resume` toggle a separate manual hold. A foreground task or manual hold delays even previously queued jobs. An already admitted job continues and retains its RAM. To release that RAM, cancel the active job.
 - The scheduler defaults to one concurrent job per logical CPU in its affinity mask. Set `max_parallel` in your local config to use an explicit cap. Sustained outside CPU use can lower the limit further, down to one job. Before each launch, the scheduler checks host MemAvailable, ancestor cgroup headroom, host memory pressure, and the estimated memory that admitted jobs have yet to allocate. The example config starts with a 4 GiB job estimate. The batch slice defaults to 95% of physical RAM. Set a machine-specific ceiling with `systemctl --user edit background-headroom.slice` by adding `MemoryMax=` under `[Slice]`. Unexpected allocations can still cause a kill.
-- A quiet job waits for running jobs to finish. While it waits or runs, later jobs wait behind it, so it gets the machine to itself. Status displays each job’s reason. Cancel a waiting quiet job to let later work pass. The scheduler owns detached submissions after accepting them, so they survive the agent or terminal exiting. A manual hold persists until resumed or the user runtime directory is cleared.
+- Jobs acquire all requested exclusive resources at admission and hold them until they finish, including across scheduler restarts. Jobs requesting the same resource start in submission order. A job waiting on an exclusive resource lets later jobs with independent requests pass. Status identifies the resource and the job holding it or queued ahead for it.
+- Once its exclusive resources are available, a quiet job waits for running jobs to finish. Later jobs wait behind it from that point until it finishes, so it gets the machine to itself. Status displays each job’s reason. Cancel a waiting quiet job to let later work pass. The scheduler owns detached submissions after accepting them, so they survive the agent or terminal exiting. A manual hold persists until resumed or the user runtime directory is cleared.
 
 ### Automatic CPU and RAM limits
 
@@ -131,7 +137,7 @@ Run `hr history` to see completed commands and pre-launch cancellations with the
 
 Run `hr timeline` for wall-clock seconds with host CPU below 50%, all job slots occupied, and queued work. The summary shows how long an extra job was eligible, time blocked by each reason, and time with unknown eligibility. The scheduler samples about every two seconds while the queue or batch is active, including waits with zero commands executing. Overlapping jobs share one interval. A passing check estimates an opportunity to dispatch another job at the start of that interval. It cannot predict throughput or subsequent memory demand.
 
-`hr timeline --json` exports the interval start, duration, average host CPU, slot limit and occupancy, executing job tokens, queue depth, and the next queued job’s ID, token, memory request, and quiet flag. Tokens join to `hr history --json`. The sampler takes the next waiting job in submission order and checks holds, quiet ordering, reservations, memory limits, and the automatic CPU limit. `reason_category` groups waits such as `outside_cpu`. The samples live in `~/.local/state/headroom/scheduler.sqlite3`. Idle time and scheduler downtime produce no samples.
+`hr timeline --json` exports the interval start, duration, average host CPU, slot limit and occupancy, executing job tokens, queue depth, and the next queued job’s ID, token, memory request, and quiet flag. Tokens join to `hr history --json`. The sampler takes the next waiting job in submission order and checks holds, exclusive resources, quiet ordering, reservations, memory limits, and the automatic CPU limit. Resource waits use `exclusive` in `reason_category` and history’s `wait_seconds_by_reason`. The samples live in `~/.local/state/headroom/scheduler.sqlite3`. Idle time and scheduler downtime produce no samples.
 
 `hr history --details` shows seconds spent on each admission barrier and the largest observed GiB shortfall for each memory limit. Jobs canceled before launch retain their wait history, including jobs whose blocking client disappears. Canceled records use the cancellation time for display and have a null start time in JSON.
 

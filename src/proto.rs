@@ -28,6 +28,8 @@ pub(crate) struct Submission {
     pub cwd: String,
     pub memory_gib: f64,
     pub quiet: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusive: Vec<String>,
     pub pin_cpu: Option<u32>,
     pub label: String,
     pub blocking: bool,

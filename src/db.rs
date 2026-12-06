@@ -16,6 +16,7 @@ pub struct Job {
     pub log_path: String,
     pub blocking: bool,
     pub quiet: bool,
+    pub exclusive: Vec<String>,
     pub client_pid: Option<u32>,
     pub client_start: Option<i64>,
     pub wait_reason: Option<String>,
@@ -83,6 +84,14 @@ pub fn open(paths: &Paths) -> Fallible<Connection> {
             INSERT INTO migrations VALUES (3);
         ")?;
     }
+    if version < 4 {
+        migration.execute_batch(
+            "
+            ALTER TABLE jobs ADD COLUMN exclusive_resources TEXT NOT NULL DEFAULT '[]';
+            INSERT INTO migrations VALUES (4);
+        ",
+        )?;
+    }
     migration.commit()?;
     Ok(db)
 }
@@ -102,9 +111,9 @@ pub fn history_records(db: &Connection) -> rusqlite::Result<Vec<String>> {
 
 pub fn insert(db: &Connection, job: &Submission) -> Fallible<i64> {
     Ok(db.query_row(
-        "INSERT INTO jobs(state,argv,cwd,memory_gib,quiet,pin_cpu,label,blocking,submitted,log_path)
-         VALUES ('waiting',?,?,?,?,?,?,?,unixepoch('subsec'),'') RETURNING id",
-        params![serde_json::to_string(&job.payload.argv)?,job.cwd,job.memory_gib,job.quiet,job.pin_cpu,job.label,job.blocking],
+        "INSERT INTO jobs(state,argv,cwd,memory_gib,quiet,pin_cpu,label,blocking,exclusive_resources,submitted,log_path)
+         VALUES ('waiting',?,?,?,?,?,?,?,?,unixepoch('subsec'),'') RETURNING id",
+        params![serde_json::to_string(&job.payload.argv)?,job.cwd,job.memory_gib,job.quiet,job.pin_cpu,job.label,job.blocking,serde_json::to_string(&job.exclusive)?],
         |row| row.get(0),
     )?)
 }
@@ -118,30 +127,32 @@ pub fn active(db: &Connection) -> Fallible<Vec<Job>> {
 }
 
 fn select_jobs(db: &Connection, id: Option<i64>, active: bool) -> Fallible<Vec<Job>> {
-    let mut query = db.prepare_cached("SELECT id,state,cwd,pin_cpu,label,exit_code,log_path,memory_gib,blocking,quiet,client_pid,client_start,wait_reason,wait_category,service_result,error_message,disturbed FROM jobs WHERE (?1 IS NULL OR id=?1) AND (NOT ?2 OR state IN ('waiting','launching','running')) ORDER BY id")?;
-    Ok(query
-        .query_map(params![id, active], |row| {
-            Ok(Job {
-                id: row.get(0)?,
-                state: row.get(1)?,
-                cwd: row.get(2)?,
-                pin_cpu: row.get(3)?,
-                label: row.get(4)?,
-                exit_code: row.get(5)?,
-                log_path: row.get(6)?,
-                memory_gib: row.get(7)?,
-                blocking: row.get(8)?,
-                quiet: row.get(9)?,
-                client_pid: row.get(10)?,
-                client_start: row.get(11)?,
-                wait_reason: row.get(12)?,
-                wait_category: row.get(13)?,
-                service_result: row.get(14)?,
-                error_message: row.get(15)?,
-                disturbed: row.get(16)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?)
+    let mut query = db.prepare_cached("SELECT id,state,cwd,pin_cpu,label,exit_code,log_path,memory_gib,blocking,quiet,client_pid,client_start,wait_reason,wait_category,service_result,error_message,disturbed,exclusive_resources FROM jobs WHERE (?1 IS NULL OR id=?1) AND (NOT ?2 OR state IN ('waiting','launching','running')) ORDER BY id")?;
+    let mut rows = query.query(params![id, active])?;
+    let mut jobs = Vec::new();
+    while let Some(row) = rows.next()? {
+        jobs.push(Job {
+            id: row.get(0)?,
+            state: row.get(1)?,
+            cwd: row.get(2)?,
+            pin_cpu: row.get(3)?,
+            label: row.get(4)?,
+            exit_code: row.get(5)?,
+            log_path: row.get(6)?,
+            memory_gib: row.get(7)?,
+            blocking: row.get(8)?,
+            quiet: row.get(9)?,
+            client_pid: row.get(10)?,
+            client_start: row.get(11)?,
+            wait_reason: row.get(12)?,
+            wait_category: row.get(13)?,
+            service_result: row.get(14)?,
+            error_message: row.get(15)?,
+            disturbed: row.get(16)?,
+            exclusive: serde_json::from_str(&row.get::<_, String>(17)?)?,
+        });
+    }
+    Ok(jobs)
 }
 
 pub fn job(db: &Connection, id: i64) -> Fallible<Option<Job>> {

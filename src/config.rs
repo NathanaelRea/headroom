@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use toml::{Table, Value};
 
 pub const BASE_ENV: &[&str] = &[
@@ -174,6 +175,7 @@ pub struct HeavyRule {
     pub pin_cpu: Option<PinCpu>,
     pub memory: Option<Value>,
     pub quiet: bool,
+    pub exclusive: Vec<String>,
 }
 
 impl HeavyRule {
@@ -278,6 +280,16 @@ fn command_rules(raw: &Table) -> io::Result<Vec<HeavyRule>> {
                 ));
             }
         };
+        let exclusive = match rule.get("exclusive") {
+            None => Vec::new(),
+            Some(Value::String(name)) => vec![name.clone()],
+            Some(value) => strings(value).ok_or_else(|| {
+                invalid("exclusive in heavy.toml must be a resource name or a list of names")
+            })?,
+        };
+        for name in &exclusive {
+            validate_exclusive_name(name)?;
+        }
         rules.push(HeavyRule {
             patterns,
             unless,
@@ -285,9 +297,42 @@ fn command_rules(raw: &Table) -> io::Result<Vec<HeavyRule>> {
             pin_cpu,
             memory: rule.get("memory").cloned(),
             quiet: rule.get("quiet").is_some_and(truthy),
+            exclusive,
         });
     }
     Ok(rules)
+}
+
+pub fn validate_exclusive_name(name: &str) -> io::Result<()> {
+    if name.trim().is_empty() || name.starts_with("worktree:") {
+        return Err(invalid(
+            "exclusive resource names must be nonempty and cannot start with 'worktree:'",
+        ));
+    }
+    Ok(())
+}
+
+pub fn exclusive_resources(names: &[String], cwd: &Path) -> Vec<String> {
+    let mut resources: BTreeSet<_> = names.iter().cloned().collect();
+    if resources.remove("worktree") {
+        let output = Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(cwd)
+            // Git itself may be shimmed. This lookup must run directly.
+            .env("HEADROOM_ACTIVE", "1")
+            .output()
+            .ok()
+            .filter(|output| output.status.success());
+        let root = output
+            .as_ref()
+            .and_then(|output| std::str::from_utf8(&output.stdout).ok())
+            .and_then(|path| path.strip_suffix('\n'))
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .unwrap_or(cwd);
+        resources.insert(format!("worktree:{}", root.display()));
+    }
+    resources.into_iter().collect()
 }
 
 fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
@@ -736,6 +781,10 @@ mod tests {
             ("match = ['uv']\nwhen_env = { FOO = 1 }", "when_env"),
             ("match = ['uv']\npin_cpu = true", "pin_cpu"),
             ("match = ['uv']\npin_cpu = -1", "pin_cpu"),
+            ("match = ['uv']\nexclusive = true", "exclusive"),
+            ("match = ['uv']\nexclusive = ['gpu', 1]", "exclusive"),
+            ("match = ['uv']\nexclusive = ''", "exclusive"),
+            ("match = ['uv']\nexclusive = 'worktree:/tmp'", "exclusive"),
         ] {
             fs::write(&file, format!("[[command]]\n{rule}\n")).unwrap();
             assert!(
@@ -760,6 +809,24 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .starts_with("skip")
+        );
+    }
+
+    #[test]
+    fn exclusive_rules_accept_one_name_or_a_list_and_scope_to_cwd_outside_git() {
+        let tmp = Temp::new();
+        fs::write(
+            tmp.0.join("heavy.toml"),
+            "[[command]]\nmatch = ['bench']\nexclusive = 'gpu'\n\
+             [[command]]\nmatch = ['build']\nexclusive = ['gpu', 'worktree', 'gpu']\n",
+        )
+        .unwrap();
+        let rules = heavy_rules(&tmp.0).unwrap();
+        assert_eq!(rules.global[0].exclusive, ["gpu"]);
+        assert_eq!(rules.global[1].exclusive, ["gpu", "worktree", "gpu"]);
+        assert_eq!(
+            exclusive_resources(&rules.global[1].exclusive, &tmp.0),
+            ["gpu".to_owned(), format!("worktree:{}", tmp.0.display())]
         );
     }
 

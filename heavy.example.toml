@@ -12,6 +12,9 @@
 # unless: skip this rule if any glob matches any argument after the program name.
 # memory: admission estimate in GiB (default_job_gib otherwise).
 # quiet: run alone on an idle machine, for benchmarks. A disturbed sample exits 75.
+# exclusive: a resource name or list of names, such as "gpu" or ["gpu", "worktree"].
+# Jobs sharing a resource run one at a time. "worktree" uses the Git top-level
+# directory (or cwd outside Git), so different checkouts can run concurrently.
 # when_env: exact caller environment values required for a match. The first matching
 # rule wins, so put rules with environment conditions before their general fallback.
 # pin_cpu: "auto" assigns a logical CPU at launch. Concurrent pinned jobs get
