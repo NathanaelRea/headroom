@@ -48,7 +48,7 @@ struct Caller {
 }
 
 enum Event {
-    Request(Request, Reply, Option<Caller>),
+    Request(Box<Request>, Reply, Option<Caller>),
     Acknowledged(i64),
     Disconnect(Reply),
     Launched(i64, Result<(), String>),
@@ -149,7 +149,7 @@ async fn connection(socket: tokio::net::UnixStream, requests: mpsc::Sender<Event
         None
     };
     requests
-        .send(Event::Request(request, tx.clone(), caller))
+        .send(Event::Request(Box::new(request), tx.clone(), caller))
         .await?;
     let result: io::Result<()> = async {
         let mut byte = [0];
@@ -999,13 +999,22 @@ impl Daemon<'_> {
             || !job.memory_gib.is_finite()
             || job.memory_gib <= 0.0
             || job
+                .steady_time_fraction
+                .is_some_and(|n| !config::valid_steady_time_fraction(n))
+            || job
                 .pin_cpu
                 .is_some_and(|cpu| cpu >= 8192 && cpu != u32::MAX)
         {
             return Err("invalid submission".into());
         }
         let tx = self.db.transaction()?;
-        let memory = crate::history_model::estimate(&tx, job.rule_id.as_deref(), job.memory_gib)?;
+        let memory = crate::history_model::estimate(
+            &tx,
+            job.rule_id.as_deref(),
+            job.memory_gib,
+            job.steady_time_fraction
+                .unwrap_or(self.config.steady_time_fraction),
+        )?;
         let id = db::insert(&tx, &job, memory)?;
         let log = if job.blocking {
             String::new()
@@ -1756,7 +1765,7 @@ pub async fn run(paths: Paths) -> Fallible<()> {
             _ = connections.join_next(), if !connections.is_empty() => {}
             Some(event) = rx.recv() => {
                 match event {
-                    Event::Request(request, reply, caller) => daemon.request(request, reply, caller).await,
+                    Event::Request(request, reply, caller) => daemon.request(*request, reply, caller).await,
                     Event::Launched(id, result) => daemon.launched(id, result).await?,
                     Event::Acknowledged(id) => {
                         daemon.unacknowledged.remove(&id);
