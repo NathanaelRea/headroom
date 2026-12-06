@@ -32,6 +32,10 @@ pub struct Job {
     pub disturbance_reason: Option<String>,
     pub caller_gone: bool,
     pub cancel_requested: bool,
+    /// Wall-clock launch time of the current attempt.
+    pub started: Option<f64>,
+    /// Predicted runtime when this attempt was launched ahead of a waiting quiet job.
+    pub backfill_seconds: Option<f64>,
 }
 
 impl Job {
@@ -144,6 +148,14 @@ pub fn open(paths: &Paths) -> Fallible<Connection> {
         ",
         )?;
     }
+    if version < 8 {
+        migration.execute_batch(
+            "
+            ALTER TABLE jobs ADD COLUMN backfill_seconds REAL;
+            INSERT INTO migrations VALUES (8);
+        ",
+        )?;
+    }
     migration.commit()?;
     Ok(db)
 }
@@ -196,7 +208,7 @@ pub fn active(db: &Connection) -> Fallible<Vec<Job>> {
 
 fn select_jobs(db: &Connection, id: Option<i64>, active: bool) -> Fallible<Vec<Job>> {
     let mut query = db.prepare_cached("SELECT id,state,cwd,pin_cpu,label,exit_code,log_path,memory_gib,blocking,quiet,client_pid,client_start,wait_reason,wait_category,service_result,error_message,disturbed,exclusive_resources,rule_id,
-        pin_request,attempt,activity_generation,disturbance_reason,caller_gone,cancel_requested,queued_at
+        pin_request,attempt,activity_generation,disturbance_reason,caller_gone,cancel_requested,queued_at,started,backfill_seconds
         FROM jobs WHERE (?1 IS NULL OR id=?1) AND (NOT ?2 OR state IN ('waiting','launching','running')) ORDER BY id")?;
     let mut rows = query.query(params![id, active])?;
     let mut jobs = Vec::new();
@@ -228,6 +240,8 @@ fn select_jobs(db: &Connection, id: Option<i64>, active: bool) -> Fallible<Vec<J
             caller_gone: row.get(23)?,
             cancel_requested: row.get(24)?,
             queued_at: row.get(25)?,
+            started: row.get(26)?,
+            backfill_seconds: row.get(27)?,
         });
     }
     Ok(jobs)
@@ -284,7 +298,7 @@ pub fn requeue(
     )?;
     tx.execute(
         "UPDATE jobs SET state='waiting',attempt=attempt+1,queued_at=unixepoch('subsec'),
-            started=NULL,pin_cpu=NULL,disturbed=0,disturbance_reason=NULL,activity_generation=NULL,
+            started=NULL,backfill_seconds=NULL,pin_cpu=NULL,disturbed=0,disturbance_reason=NULL,activity_generation=NULL,
             retry_reason=?,measurement='{}',wait_seconds_by_reason='{}',last_wait_reason=NULL,
             max_memory_shortfall_gib=0,memory_shortfalls='{}'
          WHERE id=?",

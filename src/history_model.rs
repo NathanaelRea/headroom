@@ -1,10 +1,16 @@
 //! Per-rule estimates from successful job measurements.
 
-use crate::{db, paths::Paths};
-use rusqlite::Connection;
+use crate::{
+    config::{self, HeavyRules, RepositoryScope, ShimMatch},
+    db,
+    paths::Paths,
+};
+use rusqlite::{Connection, params};
+use std::{collections::HashMap, path::Path};
 
 const GIB: f64 = (1_u64 << 30) as f64;
 const MIN_MEMORY_RUNS: i64 = 3;
+const MIN_RUNTIME_RUNS: i64 = 3;
 const MIN_LEARNED_GIB: f64 = 0.125;
 
 #[derive(Debug, Default, PartialEq)]
@@ -82,6 +88,15 @@ pub fn rule_stats(db: &Connection, rule_id: &str) -> rusqlite::Result<RuleStats>
     Ok(stats)
 }
 
+/// Predicted runtime for scheduling: the 90th percentile of successful runs, once
+/// the rule has enough of them.
+pub fn predicted_runtime(db: &Connection, rule_id: &str) -> rusqlite::Result<Option<f64>> {
+    let stats = rule_stats(db, rule_id)?;
+    Ok(stats
+        .p90_run_seconds
+        .filter(|_| stats.successful_runs >= MIN_RUNTIME_RUNS))
+}
+
 pub fn estimate(
     db: &Connection,
     rule_id: Option<&str>,
@@ -102,6 +117,40 @@ pub fn estimate(
         gib: prior_gib,
         sample_runs: None,
     })
+}
+
+/// Tag finished jobs that have no rule with the rule that matches them now, so older
+/// history feeds learned memory and runtime predictions. A job stays untagged when its
+/// match could depend on the caller environment, which history does not keep.
+pub fn link_untagged(db: &Connection, rules: &HeavyRules) -> db::Fallible<usize> {
+    let any_env = rules.matched_environment(|_, _| true);
+    let mut scopes: HashMap<String, RepositoryScope> = HashMap::new();
+    let untagged: Vec<(i64, String, String)> = db
+        .prepare("SELECT id,argv,cwd FROM jobs WHERE rule_id IS NULL AND state='done'")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut update = db.prepare("UPDATE jobs SET rule_id=? WHERE id=?")?;
+    let mut linked = 0;
+    for (id, argv, cwd) in untagged {
+        let Ok(argv) = serde_json::from_str::<Vec<String>>(&argv) else {
+            continue;
+        };
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let scope = scopes
+            .entry(cwd)
+            .or_insert_with_key(|cwd| RepositoryScope::resolve(Path::new(cwd)));
+        let identity = |env| match config::classify_in_repo(&argv, rules, env, Some(scope)) {
+            ShimMatch::Rule { repo, rule, .. } => Some(rule.identity(repo)),
+            _ => None,
+        };
+        if let Some(rule_id) = identity(&HashMap::new())
+            && identity(&any_env).as_ref() == Some(&rule_id)
+        {
+            update.execute(params![rule_id, id])?;
+            linked += 1;
+        }
+    }
+    Ok(linked)
 }
 
 pub fn preview(paths: &Paths, rule_id: &str, prior_gib: f64) -> db::Fallible<MemoryEstimate> {
@@ -193,5 +242,78 @@ mod tests {
         .unwrap();
         assert_eq!(estimate(&db, Some("run"), 4.).unwrap().gib, 1.25);
         assert_eq!(estimate(&db, None, 0.05).unwrap().gib, 0.05);
+    }
+    #[test]
+    fn links_earlier_jobs_unless_the_caller_environment_could_change_the_rule() {
+        let dir = std::env::temp_dir().join(format!("hr-history-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("heavy.toml"),
+            r#"
+[[command]]
+match = ["bench"]
+when_env = { OMP_NUM_THREADS = "1" }
+pin_cpu = "auto"
+
+[[command]]
+match = ["bench"]
+quiet = true
+
+[[command]]
+match = ["uv", "run", "*run_tests.py"]
+"#,
+        )
+        .unwrap();
+        let rules = config::heavy_rules(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE jobs (id INTEGER PRIMARY KEY, argv TEXT, cwd TEXT, state TEXT,
+                                  rule_id TEXT);
+               INSERT INTO jobs VALUES
+                (1,'["/usr/bin/uv","run","run_tests.py"]','/nonexistent','done',NULL),
+                (2,'["/usr/bin/bench"]','/nonexistent','done',NULL),
+                (3,'["make"]','/nonexistent','done',NULL),
+                (4,'["uv","run","run_tests.py","--help"]','/nonexistent','done',NULL),
+                (5,'["uv","run","run_tests.py"]','/nonexistent','waiting',NULL),
+                (6,'["uv","run","run_tests.py"]','/nonexistent','done','kept');"#,
+        )
+        .unwrap();
+        assert_eq!(link_untagged(&db, &rules).unwrap(), 1);
+        let tagged: Vec<(i64, Option<String>)> = db
+            .prepare("SELECT id,rule_id FROM jobs ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let tests_rule = serde_json::json!([1, null, ["uv", "run", "*run_tests.py"], [], {}]);
+        assert_eq!(
+            tagged,
+            [
+                (1, Some(tests_rule.to_string())),
+                (2, None),
+                (3, None),
+                (4, None),
+                (5, None),
+                (6, Some("kept".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn predicts_runtime_only_after_three_successes() {
+        let db = database();
+        for id in 1..=3 {
+            assert_eq!(predicted_runtime(&db, "run").unwrap(), None);
+            db.execute("INSERT INTO jobs VALUES (?,'run','done',0,0)", [id])
+                .unwrap();
+            db.execute(
+                "INSERT INTO history VALUES (?, json_object('run_seconds', ?))",
+                params![id, id * 10],
+            )
+            .unwrap();
+        }
+        assert_eq!(predicted_runtime(&db, "run").unwrap(), Some(30.));
     }
 }

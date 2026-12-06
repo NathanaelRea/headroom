@@ -83,6 +83,10 @@ pub struct RunningJob<'a> {
     pub quiet: bool,
     pub pin_cpu: Option<usize>,
     pub exclusive: &'a [String],
+    /// Predicted seconds left in this run. Negative once it overruns; `None` without history.
+    pub remaining_seconds: Option<f64>,
+    /// Launched ahead of a waiting quiet job.
+    pub backfilled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +98,8 @@ pub struct WaitingJob<'a> {
     pub quiet_window: QuietWindow,
     pub exclusive: &'a [String],
     pub awaiting_caller: bool,
+    /// Predicted runtime from the rule's successful history.
+    pub runtime_seconds: Option<f64>,
 }
 
 pub struct AdmissionInput<'a> {
@@ -145,6 +151,8 @@ pub struct JobDecision {
     pub decision: Decision,
     /// Carry into the next tick for waiting jobs.
     pub quiet_window: QuietWindow,
+    /// Predicted runtime when the job launches ahead of a waiting quiet job.
+    pub backfill_seconds: Option<f64>,
 }
 
 pub fn order_reason(
@@ -571,6 +579,7 @@ fn evaluate(
         id: job.id,
         decision,
         quiet_window,
+        backfill_seconds: None,
     }
 }
 
@@ -652,12 +661,34 @@ fn exclusive_reason(
     Some(WaitReason::new(message, "exclusive", None))
 }
 
+/// Backfilled runs must finish this much sooner than the quiet job's predicted start.
+const BACKFILL_RUNTIME_FACTOR: f64 = 1.25;
+const BACKFILL_MARGIN_SECONDS: f64 = 5.;
+
+/// Seconds until the running jobs are predicted to finish, when a waiting quiet job
+/// can safely let shorter work run first. `None` disables backfilling: a quiet job is
+/// running, a running job has no runtime history, or a backfilled job overran.
+fn backfill_window(running: &[RunningJob<'_>]) -> Option<f64> {
+    running.iter().try_fold(0_f64, |window, job| {
+        let remaining = job.remaining_seconds?;
+        (!job.quiet && !(job.backfilled && remaining < 0.)).then(|| window.max(remaining))
+    })
+}
+
+fn fits_backfill(job: &WaitingJob<'_>, window: Option<f64>) -> Option<f64> {
+    let runtime = job.runtime_seconds?;
+    (!job.quiet && runtime * BACKFILL_RUNTIME_FACTOR + BACKFILL_MARGIN_SECONDS <= window?)
+        .then_some(runtime)
+}
+
 pub fn admit(input: &AdmissionInput<'_>, waiting: &[WaitingJob<'_>]) -> Vec<JobDecision> {
     let configured = configured_slot_limit(input);
     let mut running = input.running.to_vec();
     let mut held = held_resources(&running);
     let mut queued = HashMap::new();
     let mut earlier_quiet = None;
+    // Fixed when the first quiet job starts waiting, so backfilled launches cannot extend it.
+    let mut quiet_window = None;
     let mut decisions = Vec::with_capacity(waiting.len());
     for job in waiting {
         let exclusive = exclusive_reason(job.exclusive, &held, &queued);
@@ -672,7 +703,13 @@ pub fn admit(input: &AdmissionInput<'_>, waiting: &[WaitingJob<'_>]) -> Vec<JobD
             }
             continue;
         }
-        let mut result = evaluate(input, job, &running, earlier_quiet, exclusive);
+        let backfill = earlier_quiet.and_then(|_| fits_backfill(job, quiet_window));
+        let ahead_of = if backfill.is_some() {
+            None
+        } else {
+            earlier_quiet
+        };
+        let mut result = evaluate(input, job, &running, ahead_of, exclusive);
         if matches!(result.decision, Decision::Launch { .. })
             && let Some(reason) = slot_reason(input, running.len(), configured)
         {
@@ -681,20 +718,24 @@ pub fn admit(input: &AdmissionInput<'_>, waiting: &[WaitingJob<'_>]) -> Vec<JobD
         match result.decision {
             Decision::Launch { pin_cpu } => {
                 held.extend(job.exclusive.iter().map(|name| (name.as_str(), job.id)));
+                result.backfill_seconds = backfill;
                 running.push(RunningJob {
                     id: job.id,
                     memory_gib: job.memory_gib,
                     quiet: job.quiet,
                     pin_cpu,
                     exclusive: job.exclusive,
+                    remaining_seconds: job.runtime_seconds,
+                    backfilled: backfill.is_some(),
                 });
             }
             Decision::Wait(_) => {
                 for name in job.exclusive {
                     queued.entry(name.as_str()).or_insert(job.id);
                 }
-                if drains_queue {
-                    earlier_quiet.get_or_insert(job.id);
+                if drains_queue && earlier_quiet.is_none() {
+                    earlier_quiet = Some(job.id);
+                    quiet_window = backfill_window(&running);
                 }
             }
             Decision::Error(_) => {}
@@ -741,6 +782,8 @@ mod tests {
             quiet: false,
             pin_cpu: None,
             exclusive: &[],
+            remaining_seconds: None,
+            backfilled: false,
         }];
         assert_eq!(order_reason(false, &running, false), None);
         assert_eq!(
@@ -875,6 +918,7 @@ mod tests {
                 quiet_window: QuietWindow::default(),
                 exclusive: &[],
                 awaiting_caller: false,
+                runtime_seconds: None,
             })
             .collect();
         assert_eq!(slot_limit(&input), 9);
@@ -899,6 +943,8 @@ mod tests {
                 quiet: false,
                 pin_cpu: None,
                 exclusive: &[],
+                remaining_seconds: None,
+                backfilled: false,
             };
             9
         ];
@@ -1176,6 +1222,7 @@ mod tests {
                 quiet_window: QuietWindow::default(),
                 exclusive: &[],
                 awaiting_caller: false,
+                runtime_seconds: None,
             })
             .collect();
         let decisions = admit(&input, &waiting);
@@ -1193,6 +1240,86 @@ mod tests {
     }
 
     #[test]
+    fn backfills_only_work_predicted_to_finish_before_the_quiet_job_can_start() {
+        let running = |remaining_seconds, backfilled| RunningJob {
+            id: 1,
+            memory_gib: 1.,
+            quiet: false,
+            pin_cpu: None,
+            exclusive: &[],
+            remaining_seconds,
+            backfilled,
+        };
+        let host = HostSnapshot {
+            mem_available_bytes: 16 << 30,
+            ..HostSnapshot::default()
+        };
+        let cpus = BTreeSet::from([0, 1, 2, 3]);
+        let topology = CpuTopology::default();
+        let config = Config::default();
+        let input = |running| AdmissionInput {
+            config: &config,
+            host: &host,
+            hold_reason: "",
+            reservation: None,
+            outside: OutsideResources::default(),
+            running,
+            allowed_cpus: &cpus,
+            topology: &topology,
+            now: 0.,
+            generation: "",
+        };
+        let job = |id, runtime_seconds| WaitingJob {
+            id,
+            memory_gib: 1.,
+            quiet: id == 2,
+            pin_cpu: None,
+            quiet_window: QuietWindow::default(),
+            exclusive: &[],
+            awaiting_caller: false,
+            runtime_seconds,
+        };
+        // Job 3 fits before the running job ends. Job 4 has no history, job 5 would
+        // finish too close to the quiet job's start, and job 6 fits after job 3 launched.
+        let waiting = [
+            job(2, Some(1.)),
+            job(3, Some(60.)),
+            job(4, None),
+            job(5, Some(77.)),
+            job(6, Some(10.)),
+        ];
+        let behind_quiet = |decision: &Decision| {
+            matches!(decision, Decision::Wait(reason)
+                if reason.message == "waiting for an earlier quiet benchmark #2")
+        };
+        let busy = [running(Some(100.), false)];
+        let decisions = admit(&input(&busy), &waiting);
+        assert!(matches!(&decisions[0].decision, Decision::Wait(reason)
+            if reason.category == "quiet benchmark waiting for running jobs to finish"));
+        assert_eq!(decisions[1].decision, Decision::Launch { pin_cpu: None });
+        assert_eq!(decisions[1].backfill_seconds, Some(60.));
+        assert!(behind_quiet(&decisions[2].decision));
+        assert!(behind_quiet(&decisions[3].decision));
+        assert_eq!(decisions[4].backfill_seconds, Some(10.));
+
+        // Unknown or overrun predictions, and an idle batch, stop backfilling.
+        let stopped = [
+            vec![running(None, false)],
+            vec![running(Some(100.), false), running(Some(-1.), true)],
+            vec![],
+        ];
+        for running in &stopped {
+            let decisions = admit(&input(running), &waiting);
+            assert!(decisions[1..].iter().all(|job| behind_quiet(&job.decision)));
+            assert!(decisions.iter().all(|job| job.backfill_seconds.is_none()));
+        }
+        // A non-backfilled job past its prediction leaves no room either.
+        let late = [running(Some(-5.), false)];
+        let decisions = admit(&input(&late), &waiting);
+        assert!(decisions[1..].iter().all(|job| behind_quiet(&job.decision)));
+    }
+
+    #[test]
     fn exclusive_wait_preserves_resource_order_and_delays_the_quiet_barrier() {
         let gpu = ["gpu".into()];
         let artifacts = ["artifacts".into()];
@@ -1203,6 +1330,8 @@ mod tests {
             quiet: false,
             pin_cpu: None,
             exclusive: &gpu,
+            remaining_seconds: None,
+            backfilled: false,
         };
         let mut input = AdmissionInput {
             config: &Config::default(),
@@ -1227,6 +1356,7 @@ mod tests {
             quiet_window: QuietWindow::default(),
             exclusive,
             awaiting_caller: false,
+            runtime_seconds: None,
         };
         let mut waiting = [job(2, &both), job(3, &artifacts), job(4, &[])];
         let decisions = admit(&input, &waiting);
@@ -1247,6 +1377,8 @@ mod tests {
 
         let unrelated = RunningJob {
             exclusive: &[],
+            remaining_seconds: None,
+            backfilled: false,
             ..running
         };
         input.running = std::slice::from_ref(&unrelated);
@@ -1289,6 +1421,8 @@ mod tests {
                 quiet: false,
                 pin_cpu: None,
                 exclusive: &[],
+                remaining_seconds: None,
+                backfilled: false,
             };
             7
         ];
@@ -1314,6 +1448,7 @@ mod tests {
                 quiet_window: QuietWindow::default(),
                 exclusive: &[],
                 awaiting_caller: false,
+                runtime_seconds: None,
             })
             .collect();
         assert_eq!(slot_limit(&input), 8);

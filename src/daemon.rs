@@ -37,6 +37,9 @@ use tokio::{
 type Reply = mpsc::Sender<Response>;
 type Identity = (u32, i64);
 
+/// How long a per-rule runtime prediction is reused before rereading history.
+const RUNTIME_CACHE_SECONDS: u64 = 30;
+
 struct Caller {
     identity: Identity,
     streams: Option<Arc<[OwnedFd; 2]>>,
@@ -382,6 +385,8 @@ struct Daemon<'a> {
     topology: host::CpuTopology,
     started: Instant,
     quiet_windows: HashMap<i64, QuietWindow>,
+    /// Per-rule runtime predictions, refreshed every `RUNTIME_CACHE_SECONDS`.
+    runtimes: HashMap<String, (Instant, Option<f64>)>,
     events: mpsc::Sender<Event>,
     pending_launches: BTreeSet<i64>,
     stop_after_launch: BTreeSet<i64>,
@@ -944,6 +949,7 @@ impl Daemon<'_> {
         &mut self,
         mut job: Job,
         pin_cpu: Option<usize>,
+        backfill_seconds: Option<f64>,
         stamp: &ActivityStamp,
     ) -> Fallible<()> {
         if let Err(error) = self.prepare_env(&job) {
@@ -967,8 +973,8 @@ impl Daemon<'_> {
         let tx = self.db.transaction()?;
         db::wait_reason(&tx, job.id, None)?;
         tx.execute(
-            "UPDATE jobs SET state='launching',pin_cpu=?,activity_generation=?,started=unixepoch('subsec') WHERE id=?",
-            params![job.pin_cpu, generation, job.id],
+            "UPDATE jobs SET state='launching',pin_cpu=?,activity_generation=?,backfill_seconds=?,started=unixepoch('subsec') WHERE id=?",
+            params![job.pin_cpu, generation, backfill_seconds, job.id],
         )?;
         tx.commit()?;
         crash_at("after-launching-write");
@@ -1271,8 +1277,28 @@ impl Daemon<'_> {
         db::job(&self.db, id)?.ok_or_else(|| format!("unknown job {id}").into())
     }
 
+    fn predicted_runtime(&mut self, rule_id: Option<&str>) -> Fallible<Option<f64>> {
+        let Some(rule_id) = rule_id else {
+            return Ok(None);
+        };
+        if let Some((at, runtime)) = self.runtimes.get(rule_id)
+            && at.elapsed() < Duration::from_secs(RUNTIME_CACHE_SECONDS)
+        {
+            return Ok(*runtime);
+        }
+        let runtime = crate::history_model::predicted_runtime(&self.db, rule_id)?;
+        self.runtimes
+            .insert(rule_id.to_owned(), (Instant::now(), runtime));
+        Ok(runtime)
+    }
+
     fn launch_waiting(&mut self, tick: bool) -> Fallible<()> {
         let jobs = db::active(&self.db)?;
+        let mut runtimes = HashMap::new();
+        for job in &jobs {
+            runtimes.insert(job.id, self.predicted_runtime(job.rule_id.as_deref())?);
+        }
+        let wall = host::wall_time();
         let running: Vec<_> = jobs
             .iter()
             .filter(|job| matches!(job.state.as_str(), "launching" | "running"))
@@ -1282,6 +1308,10 @@ impl Daemon<'_> {
                 memory_gib: job.memory_gib,
                 pin_cpu: job.pin_cpu.map(|cpu| cpu as usize),
                 exclusive: &job.exclusive,
+                remaining_seconds: job.backfill_seconds.or(runtimes[&job.id]).map(|runtime| {
+                    runtime - job.started.map_or(0., |started| (wall - started).max(0.))
+                }),
+                backfilled: job.backfill_seconds.is_some(),
             })
             .collect();
         let Some((snapshot, reading)) = &self.snapshot else {
@@ -1381,6 +1411,7 @@ impl Daemon<'_> {
                 exclusive: &job.exclusive,
                 awaiting_caller: self.unacknowledged.contains_key(&job.id)
                     || (job.blocking && !self.callers.contains_key(&job.id)),
+                runtime_seconds: runtimes[&job.id],
             })
             .collect();
         let quota = outside.batch_cpu_limit(self.cpus.len(), reservation);
@@ -1490,7 +1521,7 @@ impl Daemon<'_> {
                 }
                 Decision::Launch { pin_cpu } => {
                     self.quiet_windows.remove(&id);
-                    self.launch(job.clone(), pin_cpu, &activity)?;
+                    self.launch(job.clone(), pin_cpu, result.backfill_seconds, &activity)?;
                 }
             }
         }
@@ -1574,6 +1605,14 @@ pub async fn run(paths: Paths) -> Fallible<()> {
     let cpus = host::sched_getaffinity(0)?;
     let topology = host::cpu_topology(Path::new("/sys"), &cpus);
     let config = crate::client::load_config(&paths.config).unwrap_or_default();
+    match config::heavy_rules(&paths.config)
+        .map_err(Into::into)
+        .and_then(|rules| crate::history_model::link_untagged(&db, &rules))
+    {
+        Ok(0) => {}
+        Ok(linked) => eprintln!("hr: linked {linked} earlier jobs to their heavy rules"),
+        Err(error) => eprintln!("hr: could not link earlier jobs to heavy rules: {error}"),
+    }
     let handoff = user_work::Handoff::load(&paths.control)?;
     let mut daemon = Daemon {
         paths: Arc::new(paths),
@@ -1589,6 +1628,7 @@ pub async fn run(paths: Paths) -> Fallible<()> {
         topology,
         started: Instant::now(),
         quiet_windows: HashMap::new(),
+        runtimes: HashMap::new(),
         events: tx.clone(),
         pending_launches: BTreeSet::new(),
         stop_after_launch: BTreeSet::new(),
