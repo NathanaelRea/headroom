@@ -19,6 +19,8 @@ suggest_min_seconds = 10
 default_job_gib = 4
 # Number of overlapping memory spikes to reserve for. Zero reserves each job's full peak.
 concurrent_spikes = 1
+# Fraction of RSS-covered time used to pick steady memory. Higher values can shift steady memory to the spike buffer.
+steady_time_fraction = 0.10
 # Defaults to one concurrent job per logical CPU available to the scheduler,
 # before accounting for sustained outside CPU load. Set an explicit job cap here.
 # max_parallel = 8

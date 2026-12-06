@@ -38,6 +38,7 @@ pub struct Config {
     pub suggest_min_seconds: f64,
     pub default_job_gib: f64,
     pub concurrent_spikes: usize,
+    pub steady_time_fraction: f64,
     pub memory_some_avg10_limit: f64,
     pub quiet_seconds: f64,
     pub quiet_idle_cpus: f64,
@@ -62,6 +63,7 @@ impl Default for Config {
             suggest_min_rss_gib: 1.0,
             suggest_min_seconds: 10.0,
             concurrent_spikes: 1,
+            steady_time_fraction: 0.10,
             default_job_gib: 4.0,
             memory_some_avg10_limit: 5.0,
             quiet_seconds: 10.0,
@@ -140,6 +142,11 @@ pub fn config(directory: &Path) -> io::Result<Config> {
             .as_integer()
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| invalid("concurrent_spikes must be a nonnegative integer"))?;
+    }
+    if let Some(value) = raw.remove("steady_time_fraction") {
+        cfg.steady_time_fraction = numeric(&value)
+            .filter(|&n| n.is_finite() && n > 0.0 && n <= 1.0)
+            .ok_or_else(|| invalid("steady_time_fraction must be a finite number in (0, 1]"))?;
     }
     if let Some(value) = raw.remove("quiet_max_attempts") {
         cfg.quiet_max_attempts = value
@@ -848,6 +855,27 @@ mod tests {
         assert_eq!(cfg.user_handoff_memory_bytes(), 5 << 29);
         fs::write(&path, "user_reserve_cpu_fraction = 1.01\n").unwrap();
         assert!(config(&tmp.0).is_err());
+    }
+
+    #[test]
+    fn steady_time_fraction_config_defaults_and_validates() {
+        let tmp = Temp::new();
+        let path = tmp.0.join("config.toml");
+        fs::write(&path, "").unwrap();
+        assert_eq!(config(&tmp.0).unwrap().steady_time_fraction, 0.10);
+        for (value, expected) in [("0.25", 0.25), ("1", 1.0)] {
+            fs::write(&path, format!("steady_time_fraction = {value}")).unwrap();
+            assert_eq!(config(&tmp.0).unwrap().steady_time_fraction, expected);
+        }
+        for value in ["0", "-0.1", "1.01", "nan", "inf", "-inf", "[]"] {
+            fs::write(&path, format!("steady_time_fraction = {value}")).unwrap();
+            let error = config(&tmp.0).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                "steady_time_fraction must be a finite number in (0, 1]"
+            );
+        }
     }
 
     #[test]

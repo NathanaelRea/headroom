@@ -103,7 +103,11 @@ pub fn predicted_runtime(db: &Connection, rule_id: &str) -> rusqlite::Result<Opt
         .filter(|_| stats.successful_runs >= MIN_RUNTIME_RUNS))
 }
 
-fn profile_levels(db: &Connection, rule_id: &str) -> db::Fallible<Option<(f64, bool)>> {
+fn profile_levels(
+    db: &Connection,
+    rule_id: &str,
+    steady_time_fraction: f64,
+) -> db::Fallible<Option<(f64, bool)>> {
     if !db.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='job_profiles')",
         [],
@@ -128,8 +132,8 @@ fn profile_levels(db: &Connection, rule_id: &str) -> db::Fallible<Option<(f64, b
         let Some(near_peak) = summary.runtime_percent_at_75_percent else {
             continue;
         };
-        let target = summary.rss_coverage_seconds * 0.10;
-        if target <= 0. {
+        let target = summary.rss_coverage_seconds * steady_time_fraction;
+        if summary.rss_coverage_seconds <= 0. {
             continue;
         }
         let mut buckets: Vec<_> = profile
@@ -138,11 +142,17 @@ fn profile_levels(db: &Connection, rule_id: &str) -> db::Fallible<Option<(f64, b
             .filter_map(|point| Some((point.peak_rss_bytes?, point.rss_seconds)))
             .collect();
         buckets.sort_unstable_by_key(|bucket| std::cmp::Reverse(bucket.0));
-        let mut covered = 0.;
-        if let Some((rss, _)) = buckets.into_iter().find(|&(_, seconds)| {
-            covered += seconds;
-            covered >= target
-        }) {
+        let sustained = if steady_time_fraction == 1.0 {
+            // Full coverage includes the lowest bucket regardless of summation order.
+            buckets.last()
+        } else {
+            let mut covered = 0.;
+            buckets.iter().find(|&&(_, seconds)| {
+                covered += seconds;
+                covered >= target
+            })
+        };
+        if let Some(&(rss, _)) = sustained {
             sustained_levels.push(rss as f64 / GIB);
             near_peak_percentages.push(near_peak);
         }
@@ -158,7 +168,11 @@ fn profile_levels(db: &Connection, rule_id: &str) -> db::Fallible<Option<(f64, b
     )))
 }
 
-pub fn learned_memory(db: &Connection, rule_id: &str) -> db::Fallible<Option<MemoryEstimate>> {
+pub fn learned_memory(
+    db: &Connection,
+    rule_id: &str,
+    steady_time_fraction: f64,
+) -> db::Fallible<Option<MemoryEstimate>> {
     let stats = rule_stats(db, rule_id)?;
     let Some(gib) = stats
         .memory_gib
@@ -172,7 +186,7 @@ pub fn learned_memory(db: &Connection, rule_id: &str) -> db::Fallible<Option<Mem
         plateau: None,
         sample_runs: Some(stats.memory_runs),
     };
-    if let Some((sustained, plateau)) = profile_levels(db, rule_id)? {
+    if let Some((sustained, plateau)) = profile_levels(db, rule_id, steady_time_fraction)? {
         estimate.plateau = Some(plateau);
         if !plateau {
             // Keep the combined reservation at the historical estimate.
@@ -190,9 +204,10 @@ pub fn estimate(
     db: &Connection,
     rule_id: Option<&str>,
     prior_gib: f64,
+    steady_time_fraction: f64,
 ) -> db::Fallible<MemoryEstimate> {
     if let Some(rule_id) = rule_id
-        && let Some(estimate) = learned_memory(db, rule_id)?
+        && let Some(estimate) = learned_memory(db, rule_id, steady_time_fraction)?
     {
         return Ok(estimate);
     }
@@ -238,7 +253,12 @@ pub fn link_untagged(db: &Connection, rules: &HeavyRules) -> db::Fallible<usize>
     Ok(linked)
 }
 
-pub fn preview(paths: &Paths, rule_id: &str, prior_gib: f64) -> db::Fallible<MemoryEstimate> {
+pub fn preview(
+    paths: &Paths,
+    rule_id: &str,
+    prior_gib: f64,
+    steady_time_fraction: f64,
+) -> db::Fallible<MemoryEstimate> {
     if paths.database().try_exists()? {
         let db = db::read_only(paths)?;
         let has_rule_id: bool = db.query_row(
@@ -246,7 +266,12 @@ pub fn preview(paths: &Paths, rule_id: &str, prior_gib: f64) -> db::Fallible<Mem
             [],
             |row| row.get(0),
         )?;
-        return estimate(&db, has_rule_id.then_some(rule_id), prior_gib);
+        return estimate(
+            &db,
+            has_rule_id.then_some(rule_id),
+            prior_gib,
+            steady_time_fraction,
+        );
     }
     Ok(MemoryEstimate {
         gib: prior_gib,
@@ -259,6 +284,10 @@ pub fn preview(paths: &Paths, rule_id: &str, prior_gib: f64) -> db::Fallible<Mem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn default_fraction() -> f64 {
+        config::Config::default().steady_time_fraction
+    }
 
     fn database() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -308,7 +337,12 @@ mod tests {
     fn switches_after_three_measured_successes_and_keeps_a_floor() {
         let db = database();
         for id in 1..=3 {
-            assert_eq!(estimate(&db, Some("run"), 4.).unwrap().sample_runs, None);
+            assert_eq!(
+                estimate(&db, Some("run"), 4., default_fraction())
+                    .unwrap()
+                    .sample_runs,
+                None
+            );
             db.execute("INSERT INTO jobs VALUES (?,'run','done',0,0)", [id])
                 .unwrap();
             db.execute(
@@ -318,7 +352,7 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
-            estimate(&db, Some("run"), 4.).unwrap(),
+            estimate(&db, Some("run"), 4., default_fraction()).unwrap(),
             MemoryEstimate {
                 gib: MIN_LEARNED_GIB,
                 spike_gib: 0.,
@@ -331,8 +365,16 @@ mod tests {
             [],
         )
         .unwrap();
-        assert_eq!(estimate(&db, Some("run"), 4.).unwrap().gib, 1.25);
-        assert_eq!(estimate(&db, None, 0.05).unwrap().gib, 0.05);
+        assert_eq!(
+            estimate(&db, Some("run"), 4., default_fraction())
+                .unwrap()
+                .gib,
+            1.25
+        );
+        assert_eq!(
+            estimate(&db, None, 0.05, default_fraction()).unwrap().gib,
+            0.05
+        );
     }
     #[test]
     fn learns_brief_peaks_only_with_three_complete_eligible_profiles() {
@@ -367,7 +409,7 @@ mod tests {
             )
             .unwrap();
         };
-        let estimate_build = || estimate(&db, Some("build"), 4.).unwrap();
+        let estimate_build = || estimate(&db, Some("build"), 4., default_fraction()).unwrap();
         save(1, 1, 5., false);
         save(2, 1, 5., false);
         save(3, 1, 5., true);
@@ -385,6 +427,21 @@ mod tests {
         );
 
         db.execute("DELETE FROM job_profiles WHERE job_id <= 4", [])
+            .unwrap();
+        for id in 1..=3 {
+            save(id, 1, 15., false);
+        }
+        let default = estimate_build();
+        let higher = estimate(&db, Some("build"), 4., 0.20).unwrap();
+        assert_eq!((default.gib, default.spike_gib), (9., 0.));
+        assert_eq!((higher.gib, higher.spike_gib), (6., 3.));
+        assert_eq!(estimate(&db, Some("build"), 4., 1.0).unwrap(), higher);
+        assert_eq!(
+            default.gib + default.spike_gib,
+            higher.gib + higher.spike_gib
+        );
+
+        db.execute("DELETE FROM job_profiles WHERE job_id <= 3", [])
             .unwrap();
         save(1, 1, 5., false);
         save(2, 1, 25., false);

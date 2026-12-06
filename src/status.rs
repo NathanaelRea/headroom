@@ -1197,7 +1197,9 @@ pub fn show_rule_profiles(paths: &Paths, selector: &str, json: bool) -> Fallible
         if let Some(rule) = rule {
             runs = db::finished_profiles(&db, None, Some(&rule))?;
             if !json {
-                learned = crate::history_model::learned_memory(&db, &rule)?;
+                let config = crate::client::load_config(&paths.config)?;
+                learned =
+                    crate::history_model::learned_memory(&db, &rule, config.steady_time_fraction)?;
             }
         }
     }

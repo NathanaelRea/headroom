@@ -1005,7 +1005,12 @@ impl Daemon<'_> {
             return Err("invalid submission".into());
         }
         let tx = self.db.transaction()?;
-        let memory = crate::history_model::estimate(&tx, job.rule_id.as_deref(), job.memory_gib)?;
+        let memory = crate::history_model::estimate(
+            &tx,
+            job.rule_id.as_deref(),
+            job.memory_gib,
+            self.config.steady_time_fraction,
+        )?;
         let id = db::insert(&tx, &job, memory)?;
         let log = if job.blocking {
             String::new()

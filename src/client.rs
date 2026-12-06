@@ -521,8 +521,13 @@ fn explain_match(paths: &Paths, options: &[&str]) -> Fallible<i32> {
         config::ShimMatch::Skip(arg) => println!("Skipped by skip list ({arg:?}). Runs directly."),
         config::ShimMatch::Direct => println!("No matching rule. Runs directly."),
         config::ShimMatch::Rule { repo, index, rule } => {
-            let memory =
-                history_model::preview(paths, &rule.identity(repo), rule_memory(paths, rule)?)?;
+            let cfg = load_config(&paths.config)?;
+            let memory = history_model::preview(
+                paths,
+                &rule.identity(repo),
+                rule.memory_gib()?.unwrap_or(cfg.default_job_gib),
+                cfg.steady_time_fraction,
+            )?;
             let pin = match rule.pin_cpu {
                 None => "none".into(),
                 Some(config::PinCpu::Auto) => "auto".into(),
