@@ -11,6 +11,7 @@ pub struct Job {
     pub state: String,
     pub cwd: String,
     pub memory_gib: f64,
+    pub spike_gib: Option<f64>,
     pub rule_id: Option<String>,
     pub pin_cpu: Option<u32>,
     pub pin_request: Option<u32>,
@@ -178,6 +179,12 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             INSERT INTO migrations VALUES (9);
         ")?;
     }
+    if version < 10 {
+        migration.execute_batch(
+            "ALTER TABLE jobs ADD COLUMN spike_gib REAL;
+             INSERT INTO migrations VALUES (10);",
+        )?;
+    }
     migration.commit()
 }
 
@@ -211,10 +218,11 @@ pub fn insert(
 ) -> Fallible<i64> {
     Ok(db.query_row(
         "INSERT INTO jobs(state,argv,cwd,memory_gib,quiet,pin_request,label,blocking,exclusive_resources,
-                          rule_id,memory_sample_runs,submitted,log_path)
-         VALUES ('waiting',?,?,?,?,?,?,?,?,?,?,unixepoch('subsec'),'') RETURNING id",
+                          rule_id,memory_sample_runs,spike_gib,submitted,log_path)
+         VALUES ('waiting',?,?,?,?,?,?,?,?,?,?,?,unixepoch('subsec'),'') RETURNING id",
         params![serde_json::to_string(&job.payload.argv)?,job.cwd,memory.gib,job.quiet,job.pin_cpu,
-                job.label,job.blocking,serde_json::to_string(&job.exclusive)?,job.rule_id,memory.sample_runs],
+                job.label,job.blocking,serde_json::to_string(&job.exclusive)?,job.rule_id,memory.sample_runs,
+                (memory.spike_gib > 0.).then_some(memory.spike_gib)],
         |row| row.get(0),
     )?)
 }
@@ -229,7 +237,7 @@ pub fn active(db: &Connection) -> Fallible<Vec<Job>> {
 
 fn select_jobs(db: &Connection, id: Option<i64>, active: bool) -> Fallible<Vec<Job>> {
     let mut query = db.prepare_cached("SELECT id,state,cwd,pin_cpu,label,exit_code,log_path,memory_gib,blocking,quiet,client_pid,client_start,wait_reason,wait_category,service_result,error_message,disturbed,exclusive_resources,rule_id,
-        pin_request,attempt,activity_generation,disturbance_reason,caller_gone,cancel_requested,queued_at,started,backfill_seconds
+        pin_request,attempt,activity_generation,disturbance_reason,caller_gone,cancel_requested,queued_at,started,backfill_seconds,spike_gib
         FROM jobs WHERE (?1 IS NULL OR id=?1) AND (NOT ?2 OR state IN ('waiting','launching','running')) ORDER BY id")?;
     let mut rows = query.query(params![id, active])?;
     let mut jobs = Vec::new();
@@ -263,6 +271,7 @@ fn select_jobs(db: &Connection, id: Option<i64>, active: bool) -> Fallible<Vec<J
             queued_at: row.get(25)?,
             started: row.get(26)?,
             backfill_seconds: row.get(27)?,
+            spike_gib: row.get(28)?,
         });
     }
     Ok(jobs)
@@ -441,7 +450,7 @@ fn history_record(
     let (attempt, raw): (u32, String) = db.query_row(
         "SELECT attempt,json_object('id',id,'command',json(argv),
             'quiet',json(CASE WHEN quiet THEN 'true' ELSE 'false' END),
-            'memory_gib',memory_gib,'submitted',submitted,'started',started,
+            'memory_gib',memory_gib,'spike_gib',spike_gib,'submitted',submitted,'started',started,
             'attempt',attempt,'disturbed',json(CASE WHEN disturbed THEN 'true' ELSE 'false' END),
             'wait_seconds',max(0,coalesce(started,finished)-coalesce(queued_at,submitted)),
             'wait_seconds_by_reason',json(wait_seconds_by_reason),
@@ -531,6 +540,24 @@ pub fn wait_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_nullable_spikes_to_existing_jobs() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        db.execute_batch(
+            "ALTER TABLE jobs DROP COLUMN spike_gib;
+             DELETE FROM migrations WHERE version=10;
+             INSERT INTO jobs (id,state,argv,cwd,memory_gib,quiet,label,blocking,submitted,log_path)
+             VALUES (1,'waiting','[]','/',4,0,'',0,0,'');",
+        )
+        .unwrap();
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+        let job = job(&db, 1).unwrap().unwrap();
+        assert_eq!(job.memory_gib, 4.);
+        assert_eq!(job.spike_gib, None);
+    }
 
     #[test]
     fn finished_profiles_retain_the_newest_runs_in_each_group() {

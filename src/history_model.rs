@@ -18,6 +18,8 @@ pub struct RuleStats {
     pub successful_runs: i64,
     pub memory_runs: i64,
     pub memory_gib: Option<f64>,
+    peak_gib: Option<f64>,
+    mean_with_margin_gib: Option<f64>,
     pub median_run_seconds: Option<f64>,
     pub p90_run_seconds: Option<f64>,
 }
@@ -25,6 +27,8 @@ pub struct RuleStats {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MemoryEstimate {
     pub gib: f64,
+    pub spike_gib: f64,
+    pub plateau: Option<bool>,
     pub sample_runs: Option<i64>,
 }
 
@@ -81,7 +85,9 @@ pub fn rule_stats(db: &Connection, rule_id: &str) -> rusqlite::Result<RuleStats>
     runtimes.sort_unstable_by(f64::total_cmp);
     if stats.memory_runs != 0 {
         let mean_with_margin = rss_sum_gib / stats.memory_runs as f64 * 1.25;
-        stats.memory_gib = Some(mean_with_margin.max(p90(&peaks).unwrap_or(0.) / GIB));
+        stats.peak_gib = p90(&peaks).map(|bytes| bytes / GIB);
+        stats.mean_with_margin_gib = Some(mean_with_margin);
+        stats.memory_gib = Some(mean_with_margin.max(stats.peak_gib.unwrap_or(0.)));
     }
     stats.median_run_seconds = median(&runtimes);
     stats.p90_run_seconds = p90(&runtimes);
@@ -97,24 +103,103 @@ pub fn predicted_runtime(db: &Connection, rule_id: &str) -> rusqlite::Result<Opt
         .filter(|_| stats.successful_runs >= MIN_RUNTIME_RUNS))
 }
 
+fn profile_levels(db: &Connection, rule_id: &str) -> db::Fallible<Option<(f64, bool)>> {
+    if !db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='job_profiles')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    let mut query = db.prepare_cached(
+        "SELECT p.runtime,p.profile FROM job_profiles p JOIN jobs j ON j.id=p.job_id
+         WHERE p.rule_id=? AND p.finished IS NOT NULL AND p.attempt=j.attempt
+               AND j.state='done' AND j.exit_code=0 AND j.disturbed=0",
+    )?;
+    let mut rows = query.query([rule_id])?;
+    let mut sustained_levels = Vec::new();
+    let mut near_peak_percentages = Vec::new();
+    while let Some(row) = rows.next()? {
+        let profile: crate::profile::Profile = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        if profile.partial {
+            continue;
+        }
+        let summary = profile.summary(row.get(0)?);
+        let Some(near_peak) = summary.runtime_percent_at_75_percent else {
+            continue;
+        };
+        let target = summary.rss_coverage_seconds * 0.10;
+        if target <= 0. {
+            continue;
+        }
+        let mut buckets: Vec<_> = profile
+            .points
+            .iter()
+            .filter_map(|point| Some((point.peak_rss_bytes?, point.rss_seconds)))
+            .collect();
+        buckets.sort_unstable_by_key(|bucket| std::cmp::Reverse(bucket.0));
+        let mut covered = 0.;
+        if let Some((rss, _)) = buckets.into_iter().find(|&(_, seconds)| {
+            covered += seconds;
+            covered >= target
+        }) {
+            sustained_levels.push(rss as f64 / GIB);
+            near_peak_percentages.push(near_peak);
+        }
+    }
+    if sustained_levels.len() < MIN_MEMORY_RUNS as usize {
+        return Ok(None);
+    }
+    sustained_levels.sort_unstable_by(f64::total_cmp);
+    near_peak_percentages.sort_unstable_by(f64::total_cmp);
+    Ok(Some((
+        p90(&sustained_levels).unwrap(),
+        median(&near_peak_percentages).unwrap() >= 25.,
+    )))
+}
+
+pub fn learned_memory(db: &Connection, rule_id: &str) -> db::Fallible<Option<MemoryEstimate>> {
+    let stats = rule_stats(db, rule_id)?;
+    let Some(gib) = stats
+        .memory_gib
+        .filter(|_| stats.memory_runs >= MIN_MEMORY_RUNS)
+    else {
+        return Ok(None);
+    };
+    let mut estimate = MemoryEstimate {
+        gib: gib.max(MIN_LEARNED_GIB),
+        spike_gib: 0.,
+        plateau: None,
+        sample_runs: Some(stats.memory_runs),
+    };
+    if let Some((sustained, plateau)) = profile_levels(db, rule_id)? {
+        estimate.plateau = Some(plateau);
+        if !plateau {
+            // Keep the combined reservation at the historical estimate.
+            estimate.gib = sustained
+                .max(stats.mean_with_margin_gib.unwrap_or_default())
+                .max(MIN_LEARNED_GIB)
+                .min(estimate.gib);
+            estimate.spike_gib = (stats.peak_gib.unwrap_or_default() - estimate.gib).max(0.);
+        }
+    }
+    Ok(Some(estimate))
+}
+
 pub fn estimate(
     db: &Connection,
     rule_id: Option<&str>,
     prior_gib: f64,
-) -> rusqlite::Result<MemoryEstimate> {
-    if let Some(rule_id) = rule_id {
-        let stats = rule_stats(db, rule_id)?;
-        if stats.memory_runs >= MIN_MEMORY_RUNS
-            && let Some(gib) = stats.memory_gib
-        {
-            return Ok(MemoryEstimate {
-                gib: gib.max(MIN_LEARNED_GIB),
-                sample_runs: Some(stats.memory_runs),
-            });
-        }
+) -> db::Fallible<MemoryEstimate> {
+    if let Some(rule_id) = rule_id
+        && let Some(estimate) = learned_memory(db, rule_id)?
+    {
+        return Ok(estimate);
     }
     Ok(MemoryEstimate {
         gib: prior_gib,
+        spike_gib: 0.,
+        plateau: None,
         sample_runs: None,
     })
 }
@@ -161,10 +246,12 @@ pub fn preview(paths: &Paths, rule_id: &str, prior_gib: f64) -> db::Fallible<Mem
             [],
             |row| row.get(0),
         )?;
-        return Ok(estimate(&db, has_rule_id.then_some(rule_id), prior_gib)?);
+        return estimate(&db, has_rule_id.then_some(rule_id), prior_gib);
     }
     Ok(MemoryEstimate {
         gib: prior_gib,
+        spike_gib: 0.,
+        plateau: None,
         sample_runs: None,
     })
 }
@@ -208,6 +295,8 @@ mod tests {
                 successful_runs: 4,
                 memory_runs: 3,
                 memory_gib: Some(3.),
+                peak_gib: Some(3.),
+                mean_with_margin_gib: Some(4. / 3. * 1.25),
                 median_run_seconds: Some(3.),
                 p90_run_seconds: Some(10.),
             }
@@ -232,6 +321,8 @@ mod tests {
             estimate(&db, Some("run"), 4.).unwrap(),
             MemoryEstimate {
                 gib: MIN_LEARNED_GIB,
+                spike_gib: 0.,
+                plateau: None,
                 sample_runs: Some(3),
             }
         );
@@ -243,6 +334,68 @@ mod tests {
         assert_eq!(estimate(&db, Some("run"), 4.).unwrap().gib, 1.25);
         assert_eq!(estimate(&db, None, 0.05).unwrap().gib, 0.05);
     }
+    #[test]
+    fn learns_brief_peaks_only_with_three_complete_eligible_profiles() {
+        let db = database();
+        db.execute_batch(
+            "CREATE TABLE job_profiles (job_id INTEGER, attempt INTEGER, rule_id TEXT,
+                                        finished REAL, runtime REAL, profile TEXT);
+             ALTER TABLE jobs ADD COLUMN attempt INTEGER DEFAULT 1;",
+        )
+        .unwrap();
+        for id in 1..=6 {
+            db.execute(
+                "INSERT INTO jobs VALUES (?1,'build','done',?2,?3,1)",
+                params![id, i32::from(id == 5), id == 6],
+            )
+            .unwrap();
+            db.execute(
+                r#"INSERT INTO history VALUES (?,'{"mean_rss_bytes":4294967296,
+                    "sampled_tree_peak_rss_bytes":9663676416}')"#,
+                [id],
+            )
+            .unwrap();
+        }
+        let save = |id, attempt, near_peak, partial| {
+            let mut profile = crate::profile::Profile::default();
+            profile.partial = partial;
+            profile.observe(100. - near_peak, 100. - near_peak, Some(6 << 30), None);
+            profile.observe(100., near_peak, Some(9 << 30), None);
+            db.execute(
+                "INSERT OR REPLACE INTO job_profiles VALUES (?,?,'build',1,100,?)",
+                params![id, attempt, serde_json::to_string(&profile).unwrap()],
+            )
+            .unwrap();
+        };
+        let estimate_build = || estimate(&db, Some("build"), 4.).unwrap();
+        save(1, 1, 5., false);
+        save(2, 1, 5., false);
+        save(3, 1, 5., true);
+        save(4, 0, 5., false);
+        save(5, 1, 5., false);
+        save(6, 1, 5., false);
+        assert_eq!((estimate_build().gib, estimate_build().spike_gib), (9., 0.));
+        assert_eq!(estimate_build().plateau, None);
+
+        save(4, 1, 5., false);
+        let spiky = estimate_build();
+        assert_eq!(
+            (spiky.gib, spiky.spike_gib, spiky.plateau),
+            (6., 3., Some(false))
+        );
+
+        db.execute("DELETE FROM job_profiles WHERE job_id <= 4", [])
+            .unwrap();
+        save(1, 1, 5., false);
+        save(2, 1, 25., false);
+        save(3, 1, 35., false);
+        let plateau = estimate_build();
+        assert_eq!(
+            (plateau.gib, plateau.spike_gib, plateau.plateau),
+            (9., 0., Some(true))
+        );
+    }
+
     #[test]
     fn links_earlier_jobs_unless_the_caller_environment_could_change_the_rule() {
         let dir = std::env::temp_dir().join(format!("hr-history-model-{}", std::process::id()));

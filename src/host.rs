@@ -17,6 +17,7 @@ pub struct HostSnapshot {
     pub memory_some_avg10: f64,
     pub cpus: CpuSample,
     pub batch_used_bytes: u64,
+    pub job_non_file_bytes: BTreeMap<(i64, u32), u64>,
     pub batch_non_file_bytes: u64,
     pub cgroups: Vec<CgroupMemory>,
 }
@@ -49,6 +50,7 @@ impl HostSnapshot {
                 memory_some_avg10: memory_pressure(proc_root)?,
                 cpus: parse_cpu_sample(&data)?,
                 batch_used_bytes,
+                job_non_file_bytes: BTreeMap::new(),
                 batch_non_file_bytes,
                 cgroups,
             },
@@ -153,6 +155,10 @@ fn keyed<'a>(data: &'a str, key: &str) -> Option<&'a str> {
 
 pub fn cgroup_used(group: &Path) -> io::Result<u64> {
     Ok(cgroup_usage(group)?.1)
+}
+
+pub fn cgroup_non_file(group: &Path) -> io::Result<u64> {
+    Ok(cgroup_usage(group)?.0)
 }
 
 fn cgroup_usage(group: &Path) -> io::Result<(u64, u64)> {
