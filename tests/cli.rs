@@ -526,6 +526,72 @@ fn shim_submission_persists_the_learned_estimate() {
 }
 
 #[test]
+fn suggest_groups_worktrees_and_uses_current_matching_rules() {
+    let mut instance = Instance::new();
+    assert_eq!(success(instance.run(&["suggest", "--json"])), "[]\n");
+    instance.start();
+    let db = rusqlite::Connection::open(instance.root.join("state/scheduler.sqlite3")).unwrap();
+    let repo = "github.com/owner/strut";
+    for (pid, cwd, args, matched_env) in [
+        (
+            1,
+            "/repo/main",
+            vec!["/repo/main/.venv/bin/python", "build.py"],
+            serde_json::json!({}),
+        ),
+        (
+            2,
+            "/repo/worktree",
+            vec!["/repo/worktree/.venv/bin/python", "build.py"],
+            serde_json::json!({}),
+        ),
+        (
+            3,
+            "/repo/worktree",
+            vec!["python", "covered.py"],
+            serde_json::json!({"MODE":"build"}),
+        ),
+        (
+            4,
+            "/repo/worktree",
+            vec!["python", "build.py", "--help"],
+            serde_json::json!({}),
+        ),
+    ] {
+        let command = serde_json::json!({"argv":args,"cwd":cwd,
+            "repo":{"origin":repo,"common_dir":"/repo/main/.git"},"matched_env":matched_env});
+        db.execute(
+            "INSERT INTO outside_processes VALUES ('boot',?,100,?,?,15,20,?)",
+            rusqlite::params![pid, command.to_string(), 1_073_741_824_i64 * pid, pid],
+        )
+        .unwrap();
+    }
+    let heavy = instance.root.join("config/heavy.toml");
+    fs::write(
+        &heavy,
+        r#"
+        [[repo."/repo/main/.git".command]]
+        match = ["python", "covered.py"]
+        when_env = { MODE = "build" }
+    "#,
+    )
+    .unwrap();
+    let json = success(instance.run(&["suggest", "--json"]));
+    let groups: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["repo_key"], repo);
+    assert_eq!(groups[0]["count"], 2);
+    assert_eq!(groups[0]["memory_gib"], 2.);
+    assert_eq!(groups[0]["cwd"], "/repo/worktree");
+    let paste = success(instance.run(&["suggest"]));
+    assert!(paste.contains("[[repo.\"github.com/owner/strut\".command]]"));
+    assert!(paste.contains("match = [\"python\", \"build.py\"]"));
+    let current = fs::read_to_string(&heavy).unwrap();
+    fs::write(&heavy, format!("{current}\n{paste}")).unwrap();
+    assert_eq!(success(instance.run(&["suggest", "--json"])), "[]\n");
+}
+
+#[test]
 fn shim_skips_help_but_explicit_submissions_queue_it() {
     let mut instance = Instance::new();
     fs::write(

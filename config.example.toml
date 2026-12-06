@@ -10,6 +10,11 @@ user_reserve_cpu_fraction = 0.5
 user_reserve_memory_fraction = 0.5
 # Outside RAM growth in GiB that ends a timed user reservation.
 user_handoff_memory_gib = 1
+# Thresholds for detecting heavy agent commands outside the queue for hr suggest.
+# A process must sustain either the CPU or RSS threshold for this many seconds.
+suggest_min_cpus = 0.75
+suggest_min_rss_gib = 1
+suggest_min_seconds = 10
 # Fallback for commands without a measured memory estimate in heavy.toml.
 default_job_gib = 4
 # Defaults to one concurrent job per logical CPU available to the scheduler,

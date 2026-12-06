@@ -104,6 +104,19 @@ pub fn open(paths: &Paths) -> Fallible<Connection> {
         ",
         )?;
     }
+    if version < 6 {
+        migration.execute_batch(
+            "
+            CREATE TABLE outside_processes (
+                boot_id TEXT NOT NULL, pid INTEGER NOT NULL, start_ticks INTEGER NOT NULL,
+                command TEXT NOT NULL, peak_rss_bytes INTEGER NOT NULL, cpu_seconds REAL NOT NULL,
+                duration_seconds REAL NOT NULL, last_seen REAL NOT NULL,
+                PRIMARY KEY (boot_id,pid,start_ticks)
+            ) WITHOUT ROWID;
+            INSERT INTO migrations VALUES (6);
+        ",
+        )?;
+    }
     migration.commit()?;
     Ok(db)
 }

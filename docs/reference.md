@@ -117,8 +117,17 @@ Outside RAM use is host used memory minus the batch slice's non-file memory. Adm
 | `user_reserve_cpu_fraction` | 0.5 | Fraction of the scheduler's logical CPUs reserved before hand-off, from 0 to 1. Admission rounds the remaining CPU slots down. |
 | `user_reserve_memory_fraction` | 0.5 | Fraction of physical RAM reserved before hand-off, from 0 to 1. |
 | `user_handoff_memory_gib` | 1 | Outside RAM growth in GiB that ends a timed reservation. Also the RSS threshold for an already resident tracked PID. |
+| `suggest_min_cpus` | 0.75 | Logical CPUs a process must sustain for CPU-based detection. |
+| `suggest_min_rss_gib` | 1 | Resident GiB a process must sustain for RSS-based detection. |
+| `suggest_min_seconds` | 10 | Continuous time above either detection threshold. |
 
 ## Operations
+
+### Finding heavy commands that ran directly
+
+Run `hr suggest` for `heavy.toml` entries based on agent commands observed outside the queue. `hr suggest --json` includes the last example's argv and working directory, the process count, and the largest observed peak RSS, CPU time, and duration. The detector scans about every five seconds. It looks for the same agent environment markers as the shims and skips Headroom jobs and known agent executables. One PID and kernel start time count once per boot, including across scheduler restarts. Short processes can finish between scans.
+
+Suggestions group by program basename and arguments, then by Git origin or common directory, falling back to the working directory outside Git. Repo suggestions include their scope. Suggested memory rounds the largest observed process RSS peak up to the next quarter GiB. The current `heavy.toml` classifier filters covered commands and skip arguments. For `when_env`, Headroom saves matches to conditions in the rules at observation time. Paste selected entries into the machine-local rules. A command invoked by absolute path can be detected, and its suggested rule applies to invocations that go through the PATH shim.
 
 ### Reviewing queue utilization
 

@@ -8,6 +8,7 @@ headroom foreground -- COMMAND [ARGS...] | hold | resume
 headroom timeline [--json]         Review shared scheduler samples and extra-slot opportunities.
 headroom shims                     Link shims for the programs named in heavy.toml.
 headroom match -- COMMAND [ARGS...]  Show the shim's matching rule or why the command runs directly.
+headroom suggest [--json]          Suggest rules for heavy agent commands seen outside the queue.
 hr user [DURATION | off]           Reserve CPU and RAM until outside load rises or time runs out (default 30m).
 hr user --pid PID | -- COMMAND     Share the machine until the selected process exits.
 hr is short for headroom. Submissions print a job ID. Nested submissions run inline.
@@ -20,7 +21,7 @@ use crate::{
     paths::{Executable, Paths},
     proto::{self, Payload, Request, Response, Submission},
     status::{self, HistoryFormat},
-    timeline, user_work,
+    suggest, timeline, user_work,
 };
 use std::{
     env, fs, io,
@@ -57,6 +58,21 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
     let paths = Paths::load()?;
     if let ["match", options @ ..] = args.as_slice() {
         return explain_match(&paths, options);
+    }
+    if let ["suggest", options @ ..] = args.as_slice() {
+        const USAGE: &str = "usage: headroom suggest [--json]";
+        match options {
+            [] | ["--json"] => suggest::show(&paths, !options.is_empty())?,
+            ["-h" | "--help"] => println!("{USAGE}"),
+            _ => {
+                return Ok(argument_error(
+                    "headroom suggest",
+                    USAGE,
+                    "unexpected arguments",
+                ));
+            }
+        }
+        return Ok(0);
     }
     fs::DirBuilder::new()
         .recursive(true)

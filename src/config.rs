@@ -33,6 +33,9 @@ pub struct Config {
     pub user_reserve_cpu_fraction: f64,
     pub user_reserve_memory_fraction: f64,
     pub user_handoff_memory_gib: f64,
+    pub suggest_min_cpus: f64,
+    pub suggest_min_rss_gib: f64,
+    pub suggest_min_seconds: f64,
     pub default_job_gib: f64,
     pub memory_some_avg10_limit: f64,
     pub quiet_seconds: f64,
@@ -53,6 +56,9 @@ impl Default for Config {
             user_reserve_cpu_fraction: 0.5,
             user_reserve_memory_fraction: 0.5,
             user_handoff_memory_gib: 1.0,
+            suggest_min_cpus: 0.75,
+            suggest_min_rss_gib: 1.0,
+            suggest_min_seconds: 10.0,
             default_job_gib: 4.0,
             memory_some_avg10_limit: 5.0,
             quiet_seconds: 10.0,
@@ -147,6 +153,9 @@ pub fn config(directory: &Path) -> io::Result<Config> {
         match key.as_str() {
             "outside_cpu_window_seconds" => cfg.outside_cpu_window_seconds = number,
             "user_handoff_memory_gib" => cfg.user_handoff_memory_gib = number,
+            "suggest_min_cpus" => cfg.suggest_min_cpus = number,
+            "suggest_min_rss_gib" => cfg.suggest_min_rss_gib = number,
+            "suggest_min_seconds" => cfg.suggest_min_seconds = number,
             "default_job_gib" => cfg.default_job_gib = number,
             "memory_some_avg10_limit" => cfg.memory_some_avg10_limit = number,
             "quiet_seconds" => cfg.quiet_seconds = number,
@@ -222,6 +231,21 @@ impl Default for HeavyRules {
             global: Vec::new(),
             repos: BTreeMap::new(),
         }
+    }
+}
+
+impl HeavyRules {
+    pub fn matched_environment(
+        &self,
+        matches: impl Fn(&str, &str) -> bool,
+    ) -> HashMap<String, String> {
+        self.global
+            .iter()
+            .chain(self.repos.values().flatten())
+            .flat_map(|rule| &rule.when_env)
+            .filter(|(key, value)| matches(key, value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
     }
 }
 
@@ -442,6 +466,33 @@ fn normalize_origin(url: &str) -> String {
     normalized
 }
 
+#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+pub struct RepositoryScope {
+    pub common_dir: Option<String>,
+    pub origin: Option<String>,
+}
+
+impl RepositoryScope {
+    pub fn resolve(cwd: &Path) -> Self {
+        let Some(common_dir) = git_common_dir(cwd) else {
+            return Self::default();
+        };
+        let origin = fs::read_to_string(common_dir.join("config"))
+            .ok()
+            .and_then(|config| origin_url(&config))
+            .map(|url| normalize_origin(&url))
+            .filter(|key| !key.is_empty());
+        Self {
+            common_dir: common_dir.into_os_string().into_string().ok(),
+            origin,
+        }
+    }
+
+    pub fn key(&self) -> Option<&str> {
+        self.origin.as_deref().or(self.common_dir.as_deref())
+    }
+}
+
 struct CharacterClass {
     negated: bool,
     literals: Vec<char>,
@@ -556,6 +607,18 @@ pub fn classify<'a>(
     env: &HashMap<String, String>,
     cwd: Option<&Path>,
 ) -> ShimMatch<'a> {
+    let repo = cwd
+        .filter(|_| !rules.repos.is_empty())
+        .map(RepositoryScope::resolve);
+    classify_in_repo(argv, rules, env, repo.as_ref())
+}
+
+pub fn classify_in_repo<'a>(
+    argv: &[&str],
+    rules: &'a HeavyRules,
+    env: &HashMap<String, String>,
+    repo: Option<&RepositoryScope>,
+) -> ShimMatch<'a> {
     let Some((program, args)) = argv.split_first() else {
         return ShimMatch::Direct;
     };
@@ -588,16 +651,11 @@ pub fn classify<'a>(
         let (key, commands) = rules.repos.get_key_value(key)?;
         first_match(commands, Some(key.as_str()))
     };
-    if !rules.repos.is_empty()
-        && let Some(common_dir) = cwd.and_then(git_common_dir)
-    {
-        if let Some(found) = common_dir.to_str().and_then(scoped_match) {
+    if let Some(repo) = repo {
+        if let Some(found) = repo.common_dir.as_deref().and_then(scoped_match) {
             return found;
         }
-        if let Ok(config) = fs::read_to_string(common_dir.join("config"))
-            && let Some(url) = origin_url(&config)
-            && let Some(found) = scoped_match(&normalize_origin(&url))
-        {
+        if let Some(found) = repo.origin.as_deref().and_then(scoped_match) {
             return found;
         }
     }

@@ -153,7 +153,7 @@ pub struct StatusSnapshot {
     pub outside: Option<user_work::OutsideStatus>,
 }
 
-fn shell_join(argv: &[String]) -> String {
+pub(crate) fn shell_join(argv: &[String]) -> String {
     argv.iter()
         .map(|arg| {
             if arg.is_empty()
@@ -834,7 +834,7 @@ pub enum HistoryFormat {
     Json,
 }
 
-fn local_timestamp(time: f64) -> String {
+pub(crate) fn local_timestamp(time: f64) -> String {
     let whole = time.floor();
     let carry = ((time - whole) * 1_000_000.0).round_ties_even() == 1_000_000.0;
     let seconds = whole as libc::time_t + i64::from(carry);

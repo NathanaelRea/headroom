@@ -3,7 +3,7 @@ use crate::{
     config, control,
     db::{self, Fallible, Job},
     exec::{self, ResultRecord},
-    host,
+    host, outside_work,
     paths::{Executable, Paths},
     proto::{self, Request, Response, Submission},
     systemd::{self, ManagerProxy},
@@ -352,6 +352,7 @@ struct Daemon<'a> {
     pending_timeline: Option<(Reading, SchedulerState)>,
     last_timeline: Option<Instant>,
     outside: admission::OutsideUsage,
+    outside_detector: outside_work::Detector,
     handoff: user_work::Handoff,
     usage: HashMap<i64, Usage>,
 }
@@ -1297,6 +1298,17 @@ impl Daemon<'_> {
             }
         }
         self.ingest()?;
+        if tick
+            && !stopping
+            && let Err(error) = self.outside_detector.scan(
+                &mut self.db,
+                Path::new("/proc"),
+                &self.paths.config,
+                &self.config,
+            )
+        {
+            eprintln!("hr: could not scan outside agent work: {error}");
+        }
         Ok(())
     }
 
@@ -1368,6 +1380,7 @@ pub async fn run(paths: Paths) -> Fallible<()> {
         pending_timeline: None,
         last_timeline: None,
         outside: admission::OutsideUsage::default(),
+        outside_detector: outside_work::Detector::default(),
         handoff,
         usage: HashMap::new(),
     };
