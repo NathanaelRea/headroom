@@ -103,6 +103,16 @@ fn numeric(value: &Value) -> Option<f64> {
     }
 }
 
+pub(crate) fn valid_steady_time_fraction(n: f64) -> bool {
+    n > 0.0 && n <= 1.0
+}
+
+fn parse_steady_time_fraction(value: &Value, key: &str) -> io::Result<f64> {
+    numeric(value)
+        .filter(|&n| valid_steady_time_fraction(n))
+        .ok_or_else(|| invalid(&format!("{key} must be a finite number in (0, 1]")))
+}
+
 fn positive(value: &Value) -> io::Result<f64> {
     numeric(value)
         .filter(|n| n.is_finite() && *n > 0.0)
@@ -144,9 +154,7 @@ pub fn config(directory: &Path) -> io::Result<Config> {
             .ok_or_else(|| invalid("concurrent_spikes must be a nonnegative integer"))?;
     }
     if let Some(value) = raw.remove("steady_time_fraction") {
-        cfg.steady_time_fraction = numeric(&value)
-            .filter(|&n| n.is_finite() && n > 0.0 && n <= 1.0)
-            .ok_or_else(|| invalid("steady_time_fraction must be a finite number in (0, 1]"))?;
+        cfg.steady_time_fraction = parse_steady_time_fraction(&value, "steady_time_fraction")?;
     }
     if let Some(value) = raw.remove("quiet_max_attempts") {
         cfg.quiet_max_attempts = value
@@ -207,6 +215,7 @@ pub struct HeavyRule {
     pub when_env: BTreeMap<String, String>,
     pub pin_cpu: Option<PinCpu>,
     pub memory: Option<Value>,
+    pub steady_time_fraction: Option<f64>,
     pub quiet: bool,
     pub exclusive: Vec<String>,
 }
@@ -259,6 +268,17 @@ impl Default for HeavyRules {
 }
 
 impl HeavyRules {
+    pub fn rule_by_id(&self, id: &str) -> Option<&HeavyRule> {
+        self.global
+            .iter()
+            .map(|rule| (None, rule))
+            .chain(self.repos.iter().flat_map(|(repo, rules)| {
+                rules.iter().map(move |rule| (Some(repo.as_str()), rule))
+            }))
+            .find(|(repo, rule)| rule.identity(*repo) == id)
+            .map(|(_, rule)| rule)
+    }
+
     pub fn matched_environment(
         &self,
         matches: impl Fn(&str, &str) -> bool,
@@ -350,6 +370,12 @@ fn command_rules(raw: &Table) -> io::Result<Vec<HeavyRule>> {
             when_env,
             pin_cpu,
             memory: rule.get("memory").cloned(),
+            steady_time_fraction: rule
+                .get("steady_time_fraction")
+                .map(|value| {
+                    parse_steady_time_fraction(value, "steady_time_fraction in heavy.toml")
+                })
+                .transpose()?,
             quiet: rule.get("quiet").is_some_and(truthy),
             exclusive,
         });
@@ -919,6 +945,37 @@ mod tests {
                 .to_string()
                 .starts_with("skip")
         );
+    }
+
+    #[test]
+    fn heavy_rule_steady_time_fraction_validates_and_preserves_identity() {
+        let tmp = Temp::new();
+        let path = tmp.0.join("heavy.toml");
+        let repo = "github.com/owner/project";
+        let source = "[[repo.'github.com/owner/project'.command]]\nmatch = ['build']\n";
+        fs::write(&path, source).unwrap();
+        let rules = heavy_rules(&tmp.0).unwrap();
+        let original = &rules.repos[repo][0];
+        assert_eq!(original.steady_time_fraction, None);
+        let id = original.identity(Some(repo));
+
+        for (value, expected) in [("0.33", 0.33), ("1", 1.0)] {
+            fs::write(&path, format!("{source}steady_time_fraction = {value}")).unwrap();
+            let rules = heavy_rules(&tmp.0).unwrap();
+            let rule = &rules.repos[repo][0];
+            assert_eq!(rule.steady_time_fraction, Some(expected));
+            assert_eq!(rule.identity(Some(repo)), id);
+            assert_eq!(rules.rule_by_id(&id), Some(rule));
+        }
+        for value in ["0", "-0.1", "1.01", "nan", "inf", "-inf", "[]"] {
+            fs::write(&path, format!("{source}steady_time_fraction = {value}")).unwrap();
+            let error = heavy_rules(&tmp.0).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                "steady_time_fraction in heavy.toml must be a finite number in (0, 1]"
+            );
+        }
     }
 
     #[test]

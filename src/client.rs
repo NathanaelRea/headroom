@@ -526,7 +526,8 @@ fn explain_match(paths: &Paths, options: &[&str]) -> Fallible<i32> {
                 paths,
                 &rule.identity(repo),
                 rule.memory_gib()?.unwrap_or(cfg.default_job_gib),
-                cfg.steady_time_fraction,
+                rule.steady_time_fraction
+                    .unwrap_or(cfg.steady_time_fraction),
             )?;
             let pin = match rule.pin_cpu {
                 None => "none".into(),
@@ -541,6 +542,9 @@ fn explain_match(paths: &Paths, options: &[&str]) -> Fallible<i32> {
             }
             if !rule.when_env.is_empty() {
                 println!("  when_env = {:?}", rule.when_env);
+            }
+            if let Some(fraction) = rule.steady_time_fraction {
+                println!("  steady_time_fraction = {fraction}");
             }
             if memory.spike_gib > 0. {
                 println!(
@@ -608,6 +612,7 @@ fn shim(paths: &Paths, name: &str, args: &[&str]) -> Fallible<i32> {
     };
     let mut job = submission(&argv, memory, rule.quiet, pin_cpu, true, &rule.exclusive)?;
     job.rule_id = Some(rule.identity(repo));
+    job.steady_time_fraction = rule.steady_time_fraction;
     job.payload.env = environment.into_iter().collect();
     job.payload.raw_env = env::vars_os()
         .filter(|(key, value)| key.to_str().is_none() || value.to_str().is_none())
@@ -647,6 +652,7 @@ fn submission(
             .map_err(|_| "invalid working directory")?,
         memory_gib,
         rule_id: None,
+        steady_time_fraction: None,
         quiet,
         exclusive,
         pin_cpu,

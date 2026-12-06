@@ -507,22 +507,41 @@ fn shim_submission_persists_the_learned_estimate() {
         INSERT INTO jobs (state,argv,cwd,memory_gib,quiet,label,blocking,submitted,log_path,rule_id,exit_code)
             SELECT 'done',argv,cwd,memory_gib,quiet,label,blocking,submitted,log_path,rule_id,0
             FROM jobs CROSS JOIN (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) WHERE id=1;
-        INSERT INTO history SELECT id,'{"mean_rss_bytes":1073741824,"run_seconds":1}'
+        INSERT INTO history SELECT id,'{"mean_rss_bytes":1073741824,
+            "sampled_tree_peak_rss_bytes":2147483648,"run_seconds":100}'
+            FROM jobs WHERE id BETWEEN 2 AND 4;
+        INSERT INTO job_profiles SELECT id,attempt,rule_id,1,100,
+            '{"partial":false,"level":0,"tail_samples":1,"rss_samples":2,"rss_total":3489660928,
+              "points":[{"t":85,"r":1342177280,"p":85,"rs":85,"c":0,"cs":0},
+                        {"t":100,"r":2147483648,"p":100,"rs":15,"c":0,"cs":0}]}'
             FROM jobs WHERE id BETWEEN 2 AND 4;
         COMMIT;
     "#).unwrap();
-    fs::write(&heavy, "[[command]]\nmatch = ['true']\nmemory = 0.5\n").unwrap();
-    assert!(match_rule().contains("memory = 1.25 GiB\n  memory source = learned from 3 runs"));
+    assert!(match_rule().contains("memory = 2 GiB\n  memory source = learned from 3 runs"));
+    fs::write(
+        &heavy,
+        "[[command]]\nmatch = ['true']\nmemory = 0.5\nsteady_time_fraction = 0.33\n",
+    )
+    .unwrap();
+    let matched = match_rule();
+    assert!(matched.contains("steady_time_fraction = 0.33"));
+    assert!(matched.contains("memory = 1.25 GiB steady + 0.75 GiB spike"));
+    for selector in ["2", &rule_id] {
+        let profile = success(instance.run(&["profile", "--rule", selector]));
+        assert!(profile.contains("Learned reservation 1.25 GiB steady + 0.75 GiB spike"));
+    }
     success(instance.run(&["_shim", "true"]));
     assert!(
         success(instance.run(&["status", "5"])).contains("memory source = learned from 3 runs")
     );
-    let saved: f64 = db
-        .query_row("SELECT memory_gib FROM jobs WHERE id=5", [], |row| {
-            row.get(0)
-        })
+    let saved: (String, f64, f64) = db
+        .query_row(
+            "SELECT rule_id, memory_gib, spike_gib FROM jobs WHERE id=5",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
         .unwrap();
-    assert_eq!(saved, 1.25);
+    assert_eq!(saved, (rule_id, 1.25, 0.75));
 }
 
 #[test]

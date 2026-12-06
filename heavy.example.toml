@@ -27,6 +27,8 @@
 # If a representative test run averages 4 GiB over its lifetime (AVG GiB
 # in hr history), reserve about 4 GiB when scheduling it alongside other jobs.
 # memory = 4
+# Override the global fraction of RSS-covered time used to estimate steady memory.
+# steady_time_fraction = 0.33
 
 # Pin a single-thread run. Adapt the command and thread setting locally.
 # For: benchmark --threads 1
