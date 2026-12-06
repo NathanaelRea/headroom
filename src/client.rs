@@ -4,6 +4,7 @@ headroom [--quiet] [--memory GiB] [--exclusive NAME] [--env NAME] -- COMMAND [AR
                                    Queue and print the job ID.
 headroom status [--live] [--all | ID] | log ID | wait [--timeout SECONDS] ID | cancel ID
 headroom history [--quiet] [--details | --json]  Show recorded commands and wait reasons.
+headroom profile [--json] ID | [--json] --rule RULE_OR_JOB_ID
 headroom foreground -- COMMAND [ARGS...] | hold | resume
 headroom timeline [--json]         Review shared scheduler samples and extra-slot opportunities.
 headroom shims                     Link shims for the programs named in heavy.toml.
@@ -105,6 +106,25 @@ fn dispatch(original: &[String]) -> Fallible<i32> {
             }
         }
         ["history", options @ ..] => return history(&paths, options),
+        ["profile", options @ ..] => {
+            const USAGE: &str = "usage: headroom profile [--json] (JOB_ID | --rule RULE_OR_JOB_ID)";
+            let mut options = options.to_vec();
+            let json = take_option(&mut options, "--json");
+            match options.as_slice() {
+                ["-h" | "--help"] => println!("{USAGE}"),
+                [id] if decimal(id) => status::show_profile(&paths, parse_id(id)?, json)?,
+                ["--rule", rule] if !rule.starts_with('-') => {
+                    status::show_rule_profiles(&paths, rule, json)?
+                }
+                _ => {
+                    return Ok(argument_error(
+                        "headroom profile",
+                        USAGE,
+                        "expected a job ID or --rule with a rule or job ID",
+                    ));
+                }
+            }
+        }
         ["timeline"] | ["timeline", "--json"] => timeline::show(&paths, args.len() == 2)?,
         [action @ ("cancel" | "wait" | "log"), options @ ..] => {
             return manage(&paths, action, options);

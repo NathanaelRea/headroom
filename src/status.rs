@@ -1039,6 +1039,177 @@ pub fn show_history(paths: &Paths, format: HistoryFormat, quiet_only: bool) -> F
     )
 }
 
+pub fn show_profile(paths: &Paths, id: i64, json: bool) -> Fallible<()> {
+    let run = if paths.database().try_exists()? {
+        db::finished_profiles(&db::read_only(paths)?, Some(id), None)?.pop()
+    } else {
+        None
+    };
+    let mut out = io::stdout().lock();
+    let Some(run) = run else {
+        if json {
+            writeln!(out, "null")?;
+        } else {
+            writeln!(out, "No recorded resource profile for job {id}.")?;
+        }
+        return Ok(());
+    };
+    let summary = run.profile.summary(run.runtime);
+    if json {
+        let mut value = profile_run_json(&run, &summary);
+        value["points"] = Value::Array(
+            run.profile
+                .points
+                .iter()
+                .map(|point| {
+                    serde_json::json!({
+                        "elapsed_seconds": point.elapsed_seconds,
+                        "peak_rss_bytes": point.peak_rss_bytes,
+                        "peak_elapsed_seconds": point.peak_elapsed_seconds,
+                        "rss_coverage_seconds": point.rss_seconds,
+                        "mean_cpus": point.mean_cpus(),
+                        "cpu_coverage_seconds": point.cpu_coverage_seconds,
+                    })
+                })
+                .collect(),
+        );
+        writeln!(out, "{value}")?;
+        return Ok(());
+    }
+    let partial = if run.profile.partial {
+        " (partial)"
+    } else {
+        ""
+    };
+    let token = crate::paths::attempt_token(run.job_id, run.attempt);
+    writeln!(out, "Job {token}{partial}  {}", run.command.join(" "))?;
+    writeln!(
+        out,
+        "Runtime {:.1}s  Mean RSS {} GiB  Peak RSS {} GiB  Mean CPU {} CPUs",
+        run.runtime,
+        profile_number(summary.mean_rss_bytes.map(|rss| rss / GIB)),
+        profile_number(summary.peak_rss_bytes.map(|rss| rss as f64 / GIB)),
+        profile_number(summary.mean_cpus),
+    )?;
+    if !run.profile.points.is_empty() {
+        writeln!(out, "\n  END(s)  PEAK RSS(GiB)  MEAN CPUs")?;
+        for points in run
+            .profile
+            .points
+            .chunks(run.profile.points.len().div_ceil(20))
+        {
+            let rss = points.iter().filter_map(|point| point.peak_rss_bytes).max();
+            let cpu_seconds: f64 = points.iter().map(|point| point.cpu_seconds).sum();
+            let cpu_coverage: f64 = points.iter().map(|point| point.cpu_coverage_seconds).sum();
+            let cpus = (cpu_coverage > 0.0).then(|| cpu_seconds / cpu_coverage);
+            writeln!(
+                out,
+                "{:>8.1}  {:>13}  {:>9}",
+                points.last().unwrap().elapsed_seconds,
+                profile_number(rss.map(|rss| rss as f64 / GIB)),
+                profile_number(cpus),
+            )?;
+        }
+    }
+    writeln!(
+        out,
+        "\nRSS sampled over {:.1}s of runtime.",
+        summary.rss_coverage_seconds
+    )?;
+    for (level, seconds, percent) in [
+        (
+            90,
+            summary.seconds_at_90_percent,
+            summary.runtime_percent_at_90_percent,
+        ),
+        (
+            75,
+            summary.seconds_at_75_percent,
+            summary.runtime_percent_at_75_percent,
+        ),
+    ] {
+        let limit = if summary.downsampled { "≤" } else { "" };
+        let value = seconds.zip(percent).map_or_else(
+            || "-".into(),
+            |(seconds, percent)| format!("{limit}{seconds:.1}s ({limit}{percent:.1}%)"),
+        );
+        writeln!(out, "time ≥ {level}% of peak RSS: {value}")?;
+    }
+    Ok(())
+}
+
+fn profile_number(value: Option<f64>) -> String {
+    value.map_or_else(|| "-".into(), |value| format!("{value:.2}"))
+}
+
+fn profile_run_json(run: &db::ProfileRun, summary: &crate::profile::Summary) -> Value {
+    serde_json::json!({
+        "job_id": run.job_id, "attempt": run.attempt, "rule_id": run.rule_id,
+        "command": run.command, "runtime_seconds": run.runtime,
+        "partial": run.profile.partial, "summary": summary,
+    })
+}
+
+pub fn show_rule_profiles(paths: &Paths, selector: &str, json: bool) -> Fallible<()> {
+    let mut runs = Vec::new();
+    if paths.database().try_exists()? {
+        let db = db::read_only(paths)?;
+        let rule = match selector.parse::<i64>() {
+            Ok(id) => db::job(&db, id)?.and_then(|job| job.rule_id),
+            Err(_) => Some(selector.to_owned()),
+        };
+        if let Some(rule) = rule {
+            runs = db::finished_profiles(&db, None, Some(&rule))?;
+        }
+    }
+    let mut out = io::stdout().lock();
+    if json {
+        let values: Vec<_> = runs
+            .iter()
+            .map(|run| profile_run_json(run, &run.profile.summary(run.runtime)))
+            .collect();
+        writeln!(out, "{}", Value::Array(values))?;
+    } else if runs.is_empty() {
+        writeln!(out, "No recorded resource profiles for rule {selector}.")?;
+    } else {
+        writeln!(
+            out,
+            "JOB       PEAK GiB  ≥90%(s)  ≥75%(s)  PEAK AT  COVERAGE"
+        )?;
+        for run in runs {
+            let summary = run.profile.summary(run.runtime);
+            let duration = |seconds: Option<f64>| {
+                let limit = if summary.downsampled && seconds.is_some() {
+                    "≤"
+                } else {
+                    ""
+                };
+                format!("{limit}{}", profile_number(seconds))
+            };
+            let peak_at = summary
+                .peak_runtime_percent
+                .map_or_else(|| "-".into(), |percent| format!("{percent:.1}%"));
+            writeln!(
+                out,
+                "{:<8}  {:>8}  {:>7}  {:>7}  {:>7}  {:.1}/{:.1}s{}",
+                crate::paths::attempt_token(run.job_id, run.attempt),
+                profile_number(summary.peak_rss_bytes.map(|rss| rss as f64 / GIB)),
+                duration(summary.seconds_at_90_percent),
+                duration(summary.seconds_at_75_percent),
+                peak_at,
+                summary.rss_coverage_seconds,
+                run.runtime,
+                if run.profile.partial {
+                    " (partial)"
+                } else {
+                    ""
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn show_live(paths: &Paths, id: Option<i64>, all: bool) -> Fallible<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

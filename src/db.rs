@@ -1,5 +1,6 @@
+use crate::profile::Profile;
 use crate::{exec::ResultRecord, paths::Paths, proto::Submission};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use std::error::Error;
 pub type Fallible<T> = Result<T, Box<dyn Error>>;
@@ -47,6 +48,11 @@ impl Job {
 pub fn open(paths: &Paths) -> Fallible<Connection> {
     let mut db = Connection::open(paths.database())?;
     db.pragma_update(None, "journal_mode", "WAL")?;
+    migrate(&mut db)?;
+    Ok(db)
+}
+
+fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     let migration = db.transaction()?;
     migration
         .execute_batch("CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY)")?;
@@ -156,8 +162,23 @@ pub fn open(paths: &Paths) -> Fallible<Connection> {
         ",
         )?;
     }
-    migration.commit()?;
-    Ok(db)
+    if version < 9 {
+        migration.execute_batch("
+            CREATE TABLE job_profiles (
+                job_id INTEGER NOT NULL REFERENCES jobs(id),
+                attempt INTEGER NOT NULL,
+                rule_id TEXT,
+                finished REAL,
+                runtime REAL,
+                profile TEXT NOT NULL,
+                PRIMARY KEY (job_id, attempt)
+            );
+            CREATE INDEX job_profiles_recent ON job_profiles(rule_id, finished DESC, job_id DESC, attempt DESC)
+                WHERE finished IS NOT NULL;
+            INSERT INTO migrations VALUES (9);
+        ")?;
+    }
+    migration.commit()
 }
 
 pub fn read_only(paths: &Paths) -> Fallible<Connection> {
@@ -272,6 +293,7 @@ pub fn finish(
     if updated != 0 {
         let history = history_record(&tx, id, state, outcome, code, record)?;
         tx.execute("INSERT INTO history VALUES (?,?)", params![id, history])?;
+        finish_profile(&tx, id, record)?;
     }
     tx.commit()?;
     Ok(())
@@ -296,6 +318,7 @@ pub fn requeue(
         "INSERT INTO history_attempts VALUES (?,?,?)",
         params![job.id, job.attempt, history],
     )?;
+    finish_profile(&tx, job.id, Some(record))?;
     tx.execute(
         "UPDATE jobs SET state='waiting',attempt=attempt+1,queued_at=unixepoch('subsec'),
             started=NULL,backfill_seconds=NULL,pin_cpu=NULL,disturbed=0,disturbance_reason=NULL,activity_generation=NULL,
@@ -305,6 +328,105 @@ pub fn requeue(
         params![reason, job.id],
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+pub fn load_profile(db: &Connection, id: i64, attempt: u32) -> Fallible<Option<Profile>> {
+    let json: Option<String> = db
+        .query_row(
+            "SELECT profile FROM job_profiles WHERE job_id=? AND attempt=? AND finished IS NULL",
+            params![id, attempt],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(json.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+pub fn checkpoint_profile(
+    db: &Connection,
+    id: i64,
+    attempt: u32,
+    profile: &Profile,
+) -> Fallible<()> {
+    db.execute(
+        "INSERT INTO job_profiles (job_id,attempt,profile) VALUES (?,?,?)
+         ON CONFLICT(job_id,attempt) DO UPDATE SET profile=excluded.profile WHERE finished IS NULL",
+        params![id, attempt, serde_json::to_string(profile)?],
+    )?;
+    Ok(())
+}
+
+pub struct ProfileRun {
+    pub job_id: i64,
+    pub attempt: u32,
+    pub rule_id: Option<String>,
+    pub command: Vec<String>,
+    pub runtime: f64,
+    pub profile: Profile,
+}
+
+pub fn finished_profiles(
+    db: &Connection,
+    id: Option<i64>,
+    rule: Option<&str>,
+) -> Fallible<Vec<ProfileRun>> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='job_profiles')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut statement = db.prepare(
+        "SELECT p.job_id,p.attempt,p.rule_id,j.argv,p.runtime,p.profile
+         FROM job_profiles p JOIN jobs j ON j.id=p.job_id
+         WHERE p.finished IS NOT NULL AND (p.job_id=?1 OR p.rule_id=?2)
+         ORDER BY p.finished DESC,p.job_id DESC,p.attempt DESC LIMIT ?3",
+    )?;
+    let mut rows = statement.query(params![id, rule, if id.is_some() { 1 } else { 20 }])?;
+    let mut runs = Vec::new();
+    while let Some(row) = rows.next()? {
+        runs.push(ProfileRun {
+            job_id: row.get(0)?,
+            attempt: row.get(1)?,
+            rule_id: row.get(2)?,
+            command: serde_json::from_str(row.get_ref(3)?.as_str()?)?,
+            runtime: row.get(4)?,
+            profile: serde_json::from_str(row.get_ref(5)?.as_str()?)?,
+        });
+    }
+    Ok(runs)
+}
+
+fn finish_profile(db: &Connection, id: i64, record: Option<&ResultRecord>) -> Fallible<()> {
+    let (attempt, rule, started, finished): (u32, Option<String>, Option<f64>, Option<f64>) = db
+        .query_row(
+            "SELECT attempt,rule_id,started,finished FROM jobs WHERE id=?",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    let Some(started) = started else {
+        return Ok(());
+    };
+    let finished = record
+        .and_then(|record| record.finished)
+        .or(finished)
+        .unwrap_or_else(crate::host::wall_time);
+    let mut profile = load_profile(db, id, attempt)?.unwrap_or_default();
+    profile.partial |= record.is_none() || !profile.has_rss();
+    checkpoint_profile(db, id, attempt, &profile)?;
+    db.execute(
+        "UPDATE job_profiles SET rule_id=?,finished=?,runtime=? WHERE job_id=? AND attempt=?",
+        params![rule, finished, (finished - started).max(0.0), id, attempt],
+    )?;
+    db.execute(
+        "DELETE FROM job_profiles WHERE (job_id,attempt) IN (
+            SELECT job_id,attempt FROM job_profiles WHERE rule_id IS ? AND finished IS NOT NULL
+            ORDER BY finished DESC,job_id DESC,attempt DESC LIMIT -1 OFFSET ?
+        )",
+        params![rule, if rule.is_some() { 20 } else { 200 }],
+    )?;
     Ok(())
 }
 
@@ -404,4 +526,47 @@ pub fn wait_reason(
         params![id, category, message, shortfall],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_profiles_retain_the_newest_runs_in_each_group() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        db.execute_batch(r#"
+            WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<225)
+            INSERT INTO jobs (id,state,argv,cwd,memory_gib,quiet,label,blocking,submitted,started,log_path,rule_id)
+            SELECT id,'running','["build"]','/',1,0,'',0,0,1,'',
+                CASE WHEN id<=22 THEN 'build-rule' WHEN id=23 THEN 'other-rule' END
+            FROM ids;
+        "#).unwrap();
+        let mut profile = Profile::default();
+        profile.observe(1.0, 1.0, Some(1024), Some(0.25));
+        for id in 1..=225 {
+            checkpoint_profile(&db, id, 1, &profile).unwrap();
+            let loaded = load_profile(&db, id, 1).unwrap().unwrap();
+            assert_eq!(loaded.summary(1.0).peak_rss_bytes, Some(1024));
+            finish(&mut db, id, "interrupted", "interrupted", 1, None, None).unwrap();
+        }
+
+        let runs = finished_profiles(&db, None, Some("build-rule")).unwrap();
+        assert_eq!(runs.len(), 20);
+        assert_eq!(runs[0].job_id, 22);
+        assert_eq!(runs[19].job_id, 3);
+        assert!(runs[0].profile.partial);
+        assert_eq!(runs[0].profile.summary(1.0).mean_cpus, Some(0.25));
+        assert_eq!(
+            finished_profiles(&db, None, Some("other-rule"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(finished_profiles(&db, Some(25), None).unwrap().is_empty());
+        assert_eq!(finished_profiles(&db, Some(26), None).unwrap().len(), 1);
+        assert!(load_profile(&db, 26, 1).unwrap().is_none());
+        assert_eq!(history_records(&db).unwrap().len(), 225);
+    }
 }

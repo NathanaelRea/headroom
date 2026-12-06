@@ -678,3 +678,38 @@ finally:
             .unwrap(),
     );
 }
+
+#[test]
+fn profile_displays_samples_rule_summaries_and_missing_runs() {
+    let mut instance = Instance::new();
+    assert_eq!(success(instance.run(&["profile", "--json", "1"])), "null\n");
+    fs::write(
+        instance.root.join("config/heavy.toml"),
+        "[[command]]\nmatch = ['sleep']\nmemory = 0.05\n",
+    )
+    .unwrap();
+    instance.start();
+    success(instance.run(&["_shim", "sleep", "2.5"]));
+    let id = "1";
+    let output = success(instance.run(&["profile", id]));
+    assert!(output.contains("Runtime"));
+    assert!(output.contains("PEAK RSS(GiB)"));
+    assert!(output.contains("time ≥ 90% of peak RSS:"));
+    assert!(output.contains("time ≥ 75% of peak RSS:"));
+    let single: serde_json::Value =
+        serde_json::from_str(&success(instance.run(&["profile", id, "--json"]))).unwrap();
+    assert_eq!(single["command"][1], "2.5");
+    assert!(single["summary"]["mean_cpus"].is_number());
+    assert!(single["summary"]["peak_rss_bytes"].as_u64().unwrap() > 0);
+    assert!(single["points"].as_array().unwrap().len() >= 2);
+
+    let rule = single["rule_id"].as_str().unwrap();
+    let runs = success(instance.run(&["profile", "--rule", rule, "--json"]));
+    assert_eq!(
+        runs,
+        success(instance.run(&["profile", "--rule", id, "--json"]))
+    );
+    let runs: serde_json::Value = serde_json::from_str(&runs).unwrap();
+    assert_eq!(runs[0]["summary"], single["summary"]);
+    assert!(success(instance.run(&["profile", "--rule", id])).contains("PEAK AT"));
+}

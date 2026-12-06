@@ -13,6 +13,7 @@ mod history_model;
 mod host;
 mod outside_work;
 mod paths;
+mod profile;
 mod proto;
 mod status;
 mod suggest;

@@ -5,6 +5,7 @@ use crate::{
     exec::{self, ResultRecord},
     host, outside_work,
     paths::{Executable, Paths, attempt_token},
+    profile::Profile,
     proto::{self, Request, Response, Submission},
     systemd::{self, ManagerProxy},
     timeline::{self, SchedulerState},
@@ -252,6 +253,9 @@ struct Usage {
     low_slots: f64,
     low_admission: f64,
     low_backlog: f64,
+    profile: Profile,
+    profile_elapsed: f64,
+    profile_cpu_seconds: Option<f64>,
     rss_total: u64,
     rss_samples: u64,
     rss_peak: Option<u64>,
@@ -616,6 +620,32 @@ impl Daemon<'_> {
                 false,
             );
         }
+        let recovered = job.state == "running";
+        let mut profile = if recovered {
+            db::load_profile(&self.db, job.id, job.attempt)?.unwrap_or_default()
+        } else {
+            Profile::default()
+        };
+        profile.partial |= recovered;
+        let profile_elapsed = if recovered {
+            job.started
+                .map_or(0.0, |started| (reading.wall - started).max(0.0))
+                .max(
+                    profile
+                        .points
+                        .last()
+                        .map_or(0.0, |point| point.elapsed_seconds),
+                )
+        } else {
+            0.0
+        };
+        let profile_cpu_seconds = if recovered {
+            host::cpu_stat(&self.batch.join(self.paths.unit(job.id, job.attempt)))
+                .ok()
+                .map(|stat| stat.usage_usec as f64 / 1e6)
+        } else {
+            Some(0.0)
+        };
         let usage = Usage {
             previous: reading,
             backlog: self.backlog()?,
@@ -627,6 +657,9 @@ impl Daemon<'_> {
             low_slots: 0.0,
             low_admission: 0.0,
             low_backlog: 0.0,
+            profile,
+            profile_elapsed,
+            profile_cpu_seconds,
             rss_total: 0,
             rss_samples: 0,
             rss_peak: None,
@@ -680,13 +713,11 @@ impl Daemon<'_> {
                 continue;
             }
             let usage = self.usage.get_mut(&job.id).unwrap();
-            usage.interval(
-                ticks,
-                reading
-                    .clock
-                    .saturating_duration_since(usage.previous.clock)
-                    .as_secs_f64(),
-            );
+            let duration = reading
+                .clock
+                .saturating_duration_since(usage.previous.clock)
+                .as_secs_f64();
+            usage.interval(ticks, duration);
             usage.previous = reading;
             let group = self.batch.join(self.paths.unit(job.id, job.attempt));
             let quiet_due = usage.quiet.as_ref().is_some_and(|quiet| {
@@ -694,10 +725,12 @@ impl Daemon<'_> {
                     .previous
                     .is_none_or(|(then, _)| reading.wall - then >= 1.95)
             });
+            let mut profile_rss = None;
             if let Ok(processes) = host::cgroup_tree_processes(proc_root, &group)
                 && !processes.is_empty()
             {
                 let rss = processes.values().map(|process| process.rss).sum::<u64>();
+                profile_rss = Some(rss);
                 usage.rss_total += rss;
                 usage.rss_samples += 1;
                 usage.rss_peak = Some(usage.rss_peak.unwrap_or_default().max(rss));
@@ -720,7 +753,28 @@ impl Daemon<'_> {
                     false,
                 );
             }
-            Self::store_usage(&self.db, job.id, usage, reading.batch)?;
+            let cpu = host::cpu_stat(&group)
+                .ok()
+                .map(|stat| stat.usage_usec as f64 / 1e6);
+            let duration = if usage.profile_elapsed == 0.0 {
+                job.started
+                    .map_or(duration, |started| (reading.wall - started).max(0.0))
+            } else {
+                duration
+            };
+            usage.profile_elapsed += duration;
+            let delta = cpu
+                .zip(usage.profile_cpu_seconds)
+                .and_then(|(now, before)| (now >= before).then_some(now - before));
+            usage.profile_cpu_seconds = cpu;
+            usage.profile.partial |= profile_rss.is_none() || delta.is_none();
+            usage
+                .profile
+                .observe(usage.profile_elapsed, duration, profile_rss, delta);
+            let tx = self.db.transaction()?;
+            db::checkpoint_profile(&tx, job.id, job.attempt, &usage.profile)?;
+            Self::store_usage(&tx, job.id, usage, reading.batch)?;
+            tx.commit()?;
         }
         Ok(())
     }
@@ -753,6 +807,24 @@ impl Daemon<'_> {
                     row.get(0)
                 })?;
         let mut usage = self.usage.remove(&job.id);
+        if let Some(started) = job.started {
+            let runtime = (record.finished.unwrap_or_else(host::wall_time) - started).max(0.0);
+            if let Some(usage) = &mut usage {
+                let cpu = record
+                    .job_cpu_seconds
+                    .zip(usage.profile_cpu_seconds)
+                    .and_then(|(now, before)| (now >= before).then_some(now - before));
+                let duration = runtime - usage.profile_elapsed;
+                usage.profile.partial |= duration > 0.0 && cpu.is_none();
+                usage.profile.observe(runtime, duration, None, cpu);
+                db::checkpoint_profile(&self.db, job.id, job.attempt, &usage.profile)?;
+            } else {
+                let mut profile =
+                    db::load_profile(&self.db, job.id, job.attempt)?.unwrap_or_default();
+                profile.partial = true;
+                db::checkpoint_profile(&self.db, job.id, job.attempt, &profile)?;
+            }
+        }
         if let Some(usage) = &mut usage
             && let Some((wall, ticks)) = record.finished.zip(record.host_ticks)
             && wall >= usage.previous.wall
